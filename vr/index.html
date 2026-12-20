@@ -54,13 +54,15 @@ const S = Object.assign({
   screenDist: 1.0,   // ビューアまでの距離（m）
   screenW: 1.3,      // ビューアの幅（m）
   engageTol: 20,     // 再係合で許す向きの差（度）
-  orient: 'abs',     // 手首の向きの対応：abs＝絶対（実機）／rel＝相対
+  immersive: true, inputVersion: 2, orient: 'rel',     // 手首の向きの対応：abs＝絶対（実機）／rel＝相対
   workspace: true,   // マスターの作業空間の制限
   wsRadius: 20,      // 作業空間の半径（cm）
   quality: 1,        // 画質 0〜2
   third: 'R',        // 第3アームを受け持つ手
   sound: true, haptic: false
 }, DB.S || {});
+// 初版では絶対角の一致が操作開始の条件だった。記録と他の設定は保持。
+if (DB.S && !DB.S.inputVersion) S.orient = 'rel';
 function saveDB() { DB.S = S; try { localStorage.setItem(SKEY, JSON.stringify(DB)); } catch (e) {} }
 
 /* ---------- 効果音（Web Audio） ---------- */
@@ -273,6 +275,29 @@ VS.background = new THREE.Color(0x0d1216);
 VS.add(new THREE.HemisphereLight(0x9fb4c0, 0x101010, 0.8));
 const VR = { root: new THREE.Group(), scrL: null, scrR: null, hud: null, menu: null, bezel: null, rays: {}, recentered: false };
 VS.add(VR.root);
+// XRの基準空間はm、術野はcm。20単位/mで術野を実寸の5倍に拡大する。
+// 頭部の変位と両眼間隔には同じ倍率を用い、内視鏡の採点座標は変更しない。
+const rig = new THREE.Group(), eye = new THREE.PerspectiveCamera(60, 1, .025, 16);
+const roomEye = eye.clone();
+rig.add(eye);
+const overlay = new THREE.Mesh(new THREE.PlaneGeometry(1,1),
+  new THREE.MeshBasicMaterial({transparent:true, depthTest:false, depthWrite:false, toneMapped:false, fog:false}));
+overlay.renderOrder = 100;
+overlay.visible = false;
+ES.add(overlay);
+function renderField() {
+  rig.quaternion.copy(SCOPE.q).multiply(_q1.copy(VR.root.quaternion).invert());
+  rig.scale.setScalar(20);
+  rig.position.copy(VR.root.position).multiplyScalar(-20).applyQuaternion(rig.quaternion).add(SCOPE.tip);
+  rig.updateMatrixWorld(true);
+  const distance = 16, height = 2 * distance * Math.tan(ecam.fov * DEG / 2);
+  overlay.scale.set(height * ecam.aspect, height, 1);
+  overlay.position.copy(SCOPE.tip).addScaledVector(SCOPE.viewDir(_v1), distance);
+  overlay.quaternion.copy(SCOPE.q);
+  overlay.visible = true;
+  renderer.render(ES, eye);
+  overlay.visible = false;
+}
 (function buildRoom() {
   const floorM = new THREE.MeshBasicMaterial({ color: 0x121a1f });
   const fl = new THREE.Mesh(new THREE.CircleGeometry(4, 48), floorM); fl.rotation.x = -Math.PI / 2; fl.position.y = -1.25; VR.root.add(fl);
@@ -334,7 +359,7 @@ class Arm {
   }
   build() {
     const g = this.group;
-    while (g.children.length) { const c = g.children.pop(); c.traverse(o => { if (o.geometry) o.geometry.dispose(); }); }
+    while (g.children.length) { const c = g.children.pop(); c.traverse(o => { if (o.geometry) o.geometry.dispose(); if(o.isInstancedMesh)o.dispose(); if(o.material)o.material.dispose(); }); }
     const T = this.T;
     const metal = mat(0x7b858c, { metalness: 0.55, roughness: 0.35 }), dark = mat(0x1a2024, { metalness: 0.25, roughness: 0.45 });
     const jawM = mat(0xc8d1d6, { metalness: 0.85, roughness: 0.22 });
@@ -345,12 +370,56 @@ class Arm {
     this.joint = mkMesh(new THREE.SphereGeometry(0.34, 16, 12), dark, true, false); g.add(this.joint);
     const head = this.head = new THREE.Group(); g.add(head);                         // 原点＝顎の付け根、局所z＝顎の向き
     const cl = mkMesh(new THREE.CylinderGeometry(0.28, 0.32, LINK, 14), dark, true, false); cl.rotation.x = Math.PI / 2; cl.position.z = -LINK / 2; head.add(cl);
+    // 直交する2本の関節軸、フランジ、軸端の凹み
+    for (const [z,r,axis] of [[-LINK,.16,'x'],[0,.125,'z']]) {
+      const pin = mkMesh(new THREE.CylinderGeometry(r,r,.72,20),metal);
+      pin.rotation[axis] = Math.PI/2; pin.position.z = z; head.add(pin);
+      for (const sign of [-1,1]) {
+        const hub = mkMesh(new THREE.CylinderGeometry(r*.54,r*.54,.018,12),dark);
+        hub.position.y = sign*.36; pin.add(hub);
+      }
+    }
+    const collar = mkMesh(new THREE.TorusGeometry(.346,.034,8,28),metal);
+    collar.rotation.x = Math.PI/2; this.link.add(collar);
     const L = T.jaw, mkJaw = (sgn) => {
-      const geo = new THREE.BoxGeometry(T.w * 2, 0.11, L, 1, 1, 10); geo.translate(0, sgn * 0.055, L / 2);
+      // 掴み面を局所y=0に保ち、有窓型では外形の内側をくり抜く。
+      const outline = new THREE.Shape();
+      outline.moveTo(-T.w,0); outline.lineTo(T.w,0);
+      for(let k=1;k<=10;k++)outline.lineTo(T.w*(1-.036*k),L*.091*k);
+      outline.quadraticCurveTo(0,L*1.09,-T.w*.64,L*.91);
+      for(let k=9;k>=1;k--)outline.lineTo(-T.w*(1-.036*k),L*.091*k);
+      outline.closePath();
+      if (T.fen) {
+        const hole = new THREE.Path();
+        hole.absellipse(0,L*.51,T.w*.43,L*.30,0,Math.PI*2,true);
+        outline.holes.push(hole);
+      }
+      const geo = new THREE.ExtrudeGeometry(outline,{depth:T.scissors ? .055 : .105,
+        bevelThickness:.012,bevelSize:.012,bevelSegments:2,curveSegments:10});
+      geo.rotateX(Math.PI/2);
       const p = geo.attributes.position;
-      for (let i = 0; i < p.count; i++) { const z = p.getZ(i) / L; p.setX(i, p.getX(i) * (1 - 0.45 * z) + T.curve * z * z); p.setY(i, p.getY(i) * (1 - 0.35 * z)); }
+      for (let i=0;i<p.count;i++) {
+        const t = p.getZ(i)/L;
+        p.setX(i,p.getX(i)+T.curve*t*t+(T.scissors?sgn*.045:0));
+        p.setY(i,(p.getY(i)-.012)*(1-.32*t)+(this.type==='TUG' ? -sgn*.12*t*t : 0));
+      }
       geo.computeVertexNormals();
-      return mkMesh(geo, T.scissors ? mat(0xd8dde0, { metalness: 0.9, roughness: 0.18 }) : jawM, true, false);
+      const jaw = mkMesh(geo,jawM,true,false);
+      jaw.scale.y = -sgn;
+      if (!T.scissors) {
+        const teeth = new THREE.InstancedMesh(new THREE.BoxGeometry(1,.018,.026),metal,T.fen?20:10);
+        for(let i=0;i<10;i++){
+          const t=.21+i*.075;
+          const m=new THREE.Matrix4().makeScale(T.fen ? T.w*.26 : 2*T.w*(1-.43*t),1,1);
+          const y=-.007-(this.type==='TUG' ? sgn*.12*t*t : 0);
+          const offset=T.fen ? T.w*(.82-.35*t) : 0;
+          m.setPosition(T.curve*t*t+offset,y,t*L);
+          teeth.setMatrixAt(i,m);
+          if(T.fen)teeth.setMatrixAt(i+10,m.setPosition(-offset,y,t*L));
+        }
+        jaw.add(teeth);
+      }
+      return jaw;
     };
     this.jA = mkJaw(1); this.jB = mkJaw(-1);
     this.jA.userData.base = 1; this.jB.userData.base = -1;
@@ -374,7 +443,7 @@ class Arm {
   place(tip, q) {
     this.tip.copy(tip); this.cmd.copy(tip); this.prevTip.copy(tip);
     if (q) this.q.copy(q); else this.straightQ(this.q);
-    this.qCmd.copy(this.q); this.engaged = false; this.holding = null; this.closed = false; this.jaw = 1; this.energy = null; this.force = 0;
+    this.qCmd.copy(this.q); this.engaged = false; this.holding = null; this.closed = this._wasClosed = this.gripMis = false; this.jaw = 1; this.energy = null; this.force = 0;
     this.kin();
   }
   // 手首の可動域とシャフトの向きを更新
@@ -445,29 +514,52 @@ const HAND = { L: mkHand('L'), R: mkHand('R') };
 const INPUT = { mode: 'emu' };   // 'xr' | 'emu' | 'bot'
 
 /* ---------- Quest 2のコントローラーを読む ---------- */
+function loseHand(h) {
+  h.present = h.wsSet = h.lo = h.hi = h.sp = h.was.trig = false;
+  h.src = null;
+  h.trigger = h.squeeze = h.sx = h.sy = h.spHold = 0;
+  const arm = CTRL.armOf(h.side);
+  arm.engaged = false;
+  arm.energy = null;
+  CTRL.camStart = null;
+}
 function readXR(frame) {
   const ref = renderer.xr.getReferenceSpace(), sess = renderer.xr.getSession();
-  if (!ref || !sess || !frame) return;
+  if (!ref || !sess || !frame || (sess.visibilityState && sess.visibilityState !== 'visible')) {
+    for (const h of Object.values(HAND)) loseHand(h);
+    return;
+  }
   VR.root.updateMatrixWorld(true);
   const qRootInv = _q3.copy(VR.root.quaternion).invert();
   const seen = { L: false, R: false };
   for (const src of sess.inputSources) {
     const side = src.handedness === 'left' ? 'L' : src.handedness === 'right' ? 'R' : null;
-    if (!side || !src.gamepad) continue;
+    if (!side || !src.gamepad || src.hand) continue;
     const h = HAND[side];
-    const gp = frame.getPose(src.gripSpace || src.targetRaySpace, ref), rp = frame.getPose(src.targetRaySpace, ref);
-    if (!gp || !rp) continue;
-    seen[side] = true; h.src = src;
-    const p = gp.transform.position, o = rp.transform.orientation, rpp = rp.transform.position;
+    const ray = src.targetRaySpace && frame.getPose(src.targetRaySpace, ref);
+    const gp = (src.gripSpace && frame.getPose(src.gripSpace, ref)) || ray;
+    if (!gp) continue;
+    const space = gp === ray ? src.targetRaySpace : src.gripSpace;
+    if (h.src !== src || h.space !== space) loseHand(h);
+    seen[side] = true; h.src = src; h.space = space;
+    const {position:p, orientation:o} = gp.transform;
+    const {position:rpp, orientation:r} = (ray || gp).transform;
     h.pos.set(p.x, p.y, p.z); VR.root.worldToLocal(h.pos);
     h.q.set(o.x, o.y, o.z, o.w); h.q.premultiply(qRootInv);
-    h.rayO.set(rpp.x, rpp.y, rpp.z); h.rayD.set(0, 0, -1).applyQuaternion(_q1.set(o.x, o.y, o.z, o.w));
+    h.rayO.set(rpp.x, rpp.y, rpp.z); h.rayD.set(0, 0, -1).applyQuaternion(_q1.set(r.x, r.y, r.z, r.w));
     const b = src.gamepad.buttons, ax = src.gamepad.axes;
     h.trigger = b[0] ? b[0].value : 0; h.squeeze = b[1] ? b[1].value : 0;
     h.sp = !!(b[3] && b[3].pressed); h.lo = !!(b[4] && b[4].pressed); h.hi = !!(b[5] && b[5].pressed);
     h.sx = ax.length > 3 ? ax[2] : (ax[0] || 0); h.sy = -(ax.length > 3 ? ax[3] : (ax[1] || 0));
   }
-  HAND.L.present = seen.L; HAND.R.present = seen.R;
+  for (const side of ['L', 'R']) {
+    const h = HAND[side];
+    if (!seen[side]) loseHand(h);
+    else {
+      h.present = true;
+      if (!h.wsSet) { h.wsC.copy(h.pos); h.wsSet = true; }
+    }
+  }
 }
 function buzz(side, v = 0.4, ms = 40) {
   if (!S.haptic) return;
@@ -645,7 +737,7 @@ const CTRL = {
       const qT = this.targetQ(h, _q1);
       if (!arm.engaged) {
         // 握りの合わせ：鉗子が閉じているのに手が開いている（またはその逆）ときは操作を始めない
-        arm.gripMis = Math.abs((1 - clamp(h.trigger, 0, 1)) - arm.jaw) > 0.4;
+        arm.gripMis = (S.orient === 'abs' || !!arm.holding) && Math.abs((1 - clamp(h.trigger, 0, 1)) - arm.jaw) > 0.4;
         if (arm.gripMis) { arm.energy = null; continue; }
         if (S.orient === 'abs') {
           arm.alignErr = qT.angleTo(arm.q);
@@ -707,7 +799,7 @@ const UI = {
     this.vc = this.view.getContext('2d');
     this.hudTex = new THREE.CanvasTexture(this.hud); this.hudTex.colorSpace = THREE.SRGBColorSpace;
     this.menuTex = new THREE.CanvasTexture(this.menu); this.menuTex.colorSpace = THREE.SRGBColorSpace;
-    VR.hud.material.map = this.hudTex; VR.menu.material.map = this.menuTex;
+    overlay.material.map = VR.hud.material.map = this.hudTex; VR.menu.material.map = this.menuTex;
   },
   resize(w, h) {
     const d = Math.min(window.devicePixelRatio || 1, 2);
@@ -818,8 +910,9 @@ const UI = {
       this.text(g, String(arm.id), X + 34, H - 46, 30, '#0b1418', 800, 'center');
       this.text(g, arm.T.short, X + 70, H - 58, 22, '#ffffff', 700);
       let st = '', col = '#9fb3b8';
-      if (CTRL.camMode) { st = 'カメラ操作中'; col = '#7ff0ff'; }
-      else if (CTRL.mClutch || HAND[side].squeeze > 0.5) { st = 'クラッチ中'; col = '#ffd27f'; }
+      if (!HAND[side].present) { st = '追跡待ち：手を視野内に戻す'; col = '#ffb0a0'; }
+      else if (CTRL.camMode) { st = 'カメラ操作中'; col = '#7ff0ff'; }
+      else if (CTRL.mClutch || HAND[side].squeeze > 0.5) { st = CTRL.mClutch ? 'Xを離すと再開' : 'グリップを離すと再開'; col = '#ffd27f'; }
       else if (!arm.engaged && arm.gripMis) { st = arm.jaw < 0.5 ? 'トリガーを握って鉗子に合わせる' : 'トリガーを離して鉗子に合わせる'; col = '#7ff0ff'; }
       else if (!arm.engaged && arm.alignErr > S.engageTol * DEG) { st = `手首の向きを合わせる（${Math.round(arm.alignErr / DEG)}°）`; col = '#7ff0ff'; }
       else if (HAND[side].wsLimit) { st = '作業空間の端：クラッチで手を戻す'; col = '#ffb0a0'; }
@@ -889,7 +982,7 @@ const PAGES = {
   title(g) {
     UI.text(g, 'ROBO TRAINER VR', 640, 190, 84, '#ffffff', 800, 'center');
     UI.text(g, 'ロボット手術コンソール・トレーナー（Quest 2）', 640, 250, 30, '#9fd8c8', 600, 'center');
-    UI.wrap(g, 'Sim Nowの技能課題を参考に、コントローラーをマスターコントローラーに見立てて練習します。課題は研修で必修とされるものから順に再現しています。', 250, 320, 780, 24, 38, '#c9d8dc');
+    UI.wrap(g, 'Sim Nowの技能課題を参考に、コントローラーをマスターコントローラーに見立てて練習します。14種目の自主練習用です。公式のシミュレーターとは動作や採点が異なります。', 250, 320, 780, 24, 38, '#c9d8dc');
     UI.btn(g, 'list', '課題を選ぶ', 440, 450, 400, 84, () => UI.show('list'), { primary: true, size: 32 });
     UI.btn(g, 'help', '操作方法', 440, 552, 400, 72, () => UI.show('help'));
     UI.btn(g, 'set', '設定', 440, 642, 400, 72, () => UI.show('settings', { back: 'title' }));
@@ -898,9 +991,9 @@ const PAGES = {
   },
   list(g) {
     UI.text(g, '課題を選ぶ', 60, 92, 44, '#ffffff', 800);
-    UI.text(g, '研修の必修課題（第1段階）', 60, 134, 22, '#9fd8c8', 600);
+    UI.text(g, '技能練習 14種目', 60, 134, 22, '#9fd8c8', 600);
     const list = TASK_ORDER.map(id => TASKS[id]);
-    const cols = 2, cw = 570, ch = 92, x0 = 60, y0 = 160;
+    const cols = 2, cw = 570, ch = 88, x0 = 60, y0 = 156;
     list.forEach((t, i) => {
       const c = i % cols, r = Math.floor(i / cols), x = x0 + c * (cw + 20), y = y0 + r * (ch + 12);
       const id = 'task_' + t.id, hov = UI.hover === id;
@@ -912,7 +1005,7 @@ const PAGES = {
       UI.buttons.push({ id, x, y, w: cw, h: ch, fn: () => UI.show('intro', { id: t.id }) });
     });
     UI.btn(g, 'back', '戻る', 60, 872, 200, 62, () => UI.show('title'));
-    UI.text(g, '第2段階：FRS Railroad Track・FRS Knot Tying（縫合糸）、第3段階：鼠径ヘルニア', 1220, 912, 19, '#6f878d', 500, 'right');
+    UI.text(g, '独自の練習課題です。公式の評価・認定には使用できません。', 1220, 912, 19, '#6f878d', 500, 'right');
   },
   intro(g, d) {
     const t = TASKS[d.id];
@@ -936,7 +1029,7 @@ const PAGES = {
     const rows = [
       ['コントローラーを動かす', 'マスターの動き。位置は鉗子の先端、向きは鉗子の顎の向き'],
       ['トリガー', '顎を閉じる（握り具合で開きが変わる）'],
-      ['グリップ', 'フィンガークラッチ（その手の鉗子を止めて手を戻す）'],
+      ['グリップ', '通常は離す。握っている間はその側の鉗子を固定'],
       ['左 X（押している間）', 'マスタークラッチ（両手）'],
       ['左 Y（押している間）', 'カメラ操作：両手で画像をつかんで動かす。手前へ引くと拡大、ハンドルのように回すと回転'],
       ['左スティック 上／下', '左手の鉗子のエネルギー：上＝黄（切開）、下＝青（凝固）'],
@@ -947,19 +1040,19 @@ const PAGES = {
     ];
     let y = 160;
     for (const [a, b] of rows) { UI.text(g, a, 60, y, 23, '#9ff0c8', 700); UI.wrap(g, b, 400, y, 820, 23, 30, '#e6eef0'); y += 60; }
-    UI.wrap(g, 'クラッチを離したあと、鉗子は手首の向きが合ったときに動き出します（半透明の目安が出ているときは、それに手の向きを合わせます）。手が作業空間の端に来たら、クラッチで手を戻します。', 60, y + 14, 1160, 21, 30, '#9fb3b8');
+    UI.wrap(g, '通常はグリップを離し、手を動かします。グリップを握るとその側の鉗子が止まり、手を戻せます。相対モードでは離した位置と向きが新しい基準です。絶対モードでは半透明の目安に向きを合わせます。', 60, y + 14, 1160, 21, 30, '#9fb3b8');
     UI.btn(g, 'back', '戻る', 60, 872, 200, 62, () => UI.show(UI.data.back || 'title'));
   },
   settings(g, d) {
     UI.text(g, '設定', 60, 92, 44, '#ffffff', 800);
     const rows = [
       ['scale', '動きのスケーリング', [[1.5, 'Quick 1.5:1'], [2, 'Normal 2:1'], [3, 'Fine 3:1']]],
-      ['orient', '手首の向きの対応', [['abs', '絶対（実機と同じ）'], ['rel', '相対（合わせ不要）']]],
+      ['orient', '手首の向きの対応', [['abs', '絶対（角度合わせ）'], ['rel', '相対（合わせ不要）']]],
       ['engageTol', '再係合で許す向きの差', [[10, '10°'], [20, '20°'], [30, '30°']]],
       ['workspace', 'マスターの作業空間', [[true, '制限あり'], [false, '制限なし']]],
-      ['stereo', '立体感', [[0.6, '弱'], [1, '標準'], [1.5, '強']]],
-      ['screenDist', 'ビューアの距離', [[0.8, '近い'], [1.0, '標準'], [1.25, '遠い']]],
-      ['quality', '画質', [[0, '軽い'], [1, '標準'], [2, '高い']]],
+      ['stereo', 'モニターの立体感', [[0.6, '弱'], [1, '標準'], [1.5, '強']]],
+      ['immersive', 'VR表示', [[true, '没入型'], [false, '立体モニター']]],
+      ['quality', 'モニター画質', [[0, '軽い'], [1, '標準'], [2, '高い']]],
       ['third', '第3アームを受け持つ手', [['R', '右手'], ['L', '左手']]],
       ['sound', '効果音', [[true, 'あり'], [false, 'なし']]],
       ['haptic', '触れたときの振動', [[false, 'なし（実機と同じ）'], [true, 'あり']]],
@@ -1362,7 +1455,7 @@ function targetBall(p, r = 0.9, color = 0x3b82f6, stemTo = null) {
   g.position.copy(p); built(g); g.userData.ball = b; return g;
 }
 const TASKS = {};
-const TASK_ORDER = ['camc', 'ss30', 'emc', 'rr4', 'rtt', 'clc', 'ep2', 'tar3', 'andv', 'atw', 'bdnd'];
+const TASK_ORDER = ['camc', 'ss30', 'emc', 'rr4', 'rtt', 'clc', 'ep2', 'tar3', 'andv', 'atw', 'rail', 'bdnd', 'knot', 'hernia'];
 
 /* ---------- Ring Rollercoaster 4 ---------- */
 TASKS.rr4 = {
@@ -1915,7 +2008,7 @@ function needleTask(cfg) {
         const qj = N.q.clone().multiply(N.rel.q.clone().invert());
         arm.q.copy(qj); arm.tip.copy(N.c).sub(N.rel.p.clone().applyQuaternion(qj)); arm.kin();
         if (strain > 0.35) { this.tissueT += dt; arm.extraPen = Math.max(arm.extraPen || 0, strain + 0.2); }
-        if (strain > 1.8) { this.tears++; GM.m.crit++; GM.m.missed++; UI.say('組織が裂けました（重大）', true); N.state = 'held'; N.tis = null; this.si++; return; }
+        if (strain > 1.8) { this.tears++; GM.m.crit++; GM.m.missed++; UI.say('組織が裂けました（重大）', true); N.state = 'held'; N.tis = null; if(!this.retryOnTear)this.si++; return; }
       }
       // 針先が出たか・抜けきったか
       const tip = N.tipPt(new V3()), sd = surfSigned(sf, tip);
@@ -2010,13 +2103,200 @@ TASKS.atw = needleTask({
 /* ============================================================
    進行：課題の開始・毎フレームの更新・採点・描画・VRの開始
    ============================================================ */
+// 連続縫合。通過済みの糸を固定し、次の刺入点までを針尾に連結する。
+function filament(color) {
+  const line = built(new THREE.Line(new THREE.BufferGeometry(),new THREE.LineBasicMaterial({color})));
+  line.frustumCulled = false;
+  return line;
+}
+TASKS.rail = needleTask({
+  id:'rail', retryOnTear:true, name:'Railroad Track', skill:'連続縫合・刺入点と刺出点の精度',
+  score:{time:[165,480],eom:[210,620],ws:[12,28]},
+  desc:'平行な2列の印を左から順に縫います。各組の手前の黄点から奥の緑点へ針を通し、針全体を抜いてから次の組に進みます。',
+  keys:'各点から4.5 mm以内に通すと糸が残ります。外した場合は同じ組をやり直します。糸の張力は評価しません。',
+  buildPad(){
+    const sf=flatPad(18,10,2,0,0,M.foam);
+    const seam=built(mkMesh(new THREE.BoxGeometry(14,.025,.12),mat(0x572237)));
+    seam.position.copy(sf.p);
+    this.strand=filament(0x352078);
+    this.path=[];
+    return sf;
+  },
+  stations(sf){
+    return Array.from({length:6},(_,i)=>{
+      const c=new V3(-5+2*i,sf.p.y,0);
+      return {c,a:c.clone().addScaledVector(AXZ,.85),b:c.clone().addScaledVector(AXZ,-.85)};
+    });
+  },
+  restPos(){return new V3(-4,2.08,3.3);},
+  setScope(){SCOPE.set(PORTS.cam,new V3(0,2,0),16,{cone:60});},
+  finishPass(t){
+    const s=this.st[this.si];
+    if(!s)return;
+    const a=t.E.distanceTo(s.a),b=t.X.distanceTo(s.b);
+    this.errs.push((a+b)/2);
+    if(Math.max(a,b)>.45){GM.m.missed++; UI.say('同じ組をやり直してください',true);return;}
+    this.path.push(t.E.clone().addScaledVector(AXY,.06),t.X.clone().addScaledVector(AXY,.06));
+    this.si++; AU.ok();
+  },
+  sync(){
+    this.N.tline.visible=!this.path.length;
+    if(!this.path.length)return;
+    const points=[...this.path,this.N.pt(Math.PI,new V3())];
+    const geo=this.strand.geometry;
+    if(geo.attributes.position?.count!==points.length){
+      geo.dispose(); this.strand.geometry=new THREE.BufferGeometry().setFromPoints(points);
+    }else{
+      const attr=geo.attributes.position;
+      points.forEach((p,i)=>attr.setXYZ(i,p.x,p.y,p.z));
+      attr.needsUpdate=true;
+    }
+  }
+});
+
+TASKS.knot={
+  id:'knot',name:'Knot Tying',skill:'両手協調・巻き付けと牽引',
+  arms:[1,2],tools:{1:'LND',2:'LND'},uses:['drop','missed'],
+  score:{time:[120,390],eom:[140,490],ws:[12,28]},
+  desc:'左右の糸端を把持し、右の糸端を中心に左の糸端を上から見て時計回りに2周させます。左右に引いて輪を寄せ、次は反時計回りに1周させて再び引きます。',
+  keys:'両端の水平距離を1〜5 cmに保って回し、合図が出たら左右に6 cm以上開きます。巻き付け動作の練習で、実際の結び目の形成や強度は評価しません。',
+  build(){
+    buildRoomBase();board(26,18);
+    placeArms(this,{1:[-3,3,1],2:[3,3,1]});
+    SCOPE.set(PORTS.cam,new V3(0,1,0),15,{cone:65});
+    this.round=0; this.angle=0; this.last=null; this.pull=false;
+    this.ends=[-1,1].map((sign,i)=>{
+      const color=i?0xffb32a:0x3aa0ff;
+      const it=track(new Item(.23,.85,color));
+      it.c.set(sign*2,.25,1); it.state='rest'; GRAB.items.push(it);
+      it.eyelet=built(mkMesh(new THREE.TorusGeometry(.46,.09,8,24),M.metal));
+      it.eyelet.position.set(sign*1.4,.5,-1);
+      it.line=filament(color); it.line.geometry.setFromPoints([it.c,it.eyelet.position]);
+      return it;
+    });
+  },
+  onRelease(it){it.state='free';it.v.setScalar(0);this.last=null;this.angle=0;this.pull=false;GM.m.drops++;},
+  step(dt){
+    for(const it of this.ends){
+      if(it.holder)relPose(it.holder,it.rel,it.c,it.q);
+      else it.fall(dt,0);
+      const pos=it.line.geometry.attributes.position;
+      pos.setXYZ(0,it.c.x,it.c.y,it.c.z);
+      pos.setXYZ(1,...it.eyelet.position.toArray());pos.needsUpdate=true;
+    }
+    if(this.done())return;
+    const [a,b]=this.ends;
+    const required=this.round?1:2;
+    GM.progress='第'+(this.round+1)+'投　'+(this.angle/(2*Math.PI)).toFixed(1)+' / '+required+' 周';
+    if(a.holder!==ARMS[1]||b.holder!==ARMS[2]||!a.holder.engaged||!b.holder.engaged){
+      this.last=null; GM.hint='左で青、右で黄の糸端を把持する';return;
+    }
+    const dx=a.c.x-b.c.x,dz=a.c.z-b.c.z;
+    if(this.pull){
+      GM.hint='両端を左右に引き離す（6 cm以上）';
+      if(dx<=-6 && Math.abs(dz)<2){
+        this.round++;this.last=null;this.angle=0;this.pull=false;
+        b.eyelet.position.x=this.round===1 ? .85 : .55;
+        a.eyelet.position.x=-b.eyelet.position.x;AU.ok();
+      }
+      return;
+    }
+    const radius=Math.hypot(dx,dz);
+    if(radius<1||radius>5){this.last=null;this.angle=0;GM.hint='糸端の水平距離を1〜5 cmに戻す';return;}
+    GM.hint=this.round?'青を黄の周りに反時計回りに1周':'青を黄の周りに時計回りに2周';
+    const theta=Math.atan2(dz,dx);
+    if(this.last!==null){
+      const delta=theta-this.last;
+      const step=Math.atan2(Math.sin(delta),Math.cos(delta))*(this.round?-1:1);
+      if(Math.abs(step)<Math.PI/2)this.angle=Math.max(0,this.angle+step);
+      else this.angle=0;
+      if(this.angle>=2*Math.PI*required-.08){this.pull=true;AU.tick();}
+    }
+    this.last=theta;
+  },
+  done(){return this.round===2;}
+};
+
+// 模式図上の位置認識と両手操作。経路はゲーム用で、臨床の切開線ではない。
+TASKS.hernia={
+  id:'hernia',name:'Inguinal Hernia',skill:'解剖の同定・切開と剝離の操作練習',
+  arms:[1,2],tools:{1:'MAR',2:'MCS'},uses:['missed'],
+  score:{time:[130,420],eom:[160,540],ws:[12,28]},
+  desc:'模式図上で指定された構造に右鉗子で触れます。続いて左で青い把持部を引き上げ、右で膜の奥の縁を左から右へ切開し、下の層を剝離します。最後に誘導表示なしで繰り返します。',
+  keys:'切開は右トリガーを閉じ、剝離は開いてなぞります。赤い血管への接触は減点です。配置と操作は練習用に簡略化しており、実際の術式を示すものではありません。',
+  build(){
+    buildRoomBase();board(24,17,0,0,0,M.tissue);
+    SCOPE.set(PORTS.cam,new V3(0,1,0),17,{cone:65});
+    placeArms(this,{1:[-4,3,2],2:[4,3,2]});
+    this.phase=0;this.index=0;this.hit=false;this.hold=0;this.lift=false;
+    const tube=(pts,r,color)=>built(mkMesh(new THREE.TubeGeometry(
+      new THREE.CatmullRomCurve3(pts.map(p=>new V3(...p))),24,r,10),mat(color)));
+    this.vessel=tube([[-2,.3,4],[-1,.3,2],[0,.3,0],[.6,.3,-2],[1,.3,-5]],.22,0xc32d42);
+    this.samples=this.vessel.geometry.parameters.path.getPoints(36);
+    tube([[-6,.22,3],[-3,.22,3.8],[-1.8,.22,4]],.25,0xffefd0);
+    const ring=built(mkMesh(new THREE.TorusGeometry(1,.2,10,36),mat(0xffaf74)));
+    ring.rotation.x=Math.PI/2;ring.position.set(3,.3,1);
+    this.landmarks=[['下腹壁血管',new V3(0,.3,0)],['深鼠径輪',ring.position],['恥骨櫛靱帯',new V3(-3,.22,3.8)]];
+    this.tab=targetBall(new V3(-5,.65,0),.48,0x349efa);
+    this.tab.visible=false;
+    this.pieces=Array.from({length:9},(_,i)=>{
+      const p=built(mkMesh(new THREE.BoxGeometry(.98,.16,2.4),mat(0xe69887)));
+      p.position.set(i-4,.86,-2.2);p.visible=false;return p;
+    });
+    this.marker=targetBall(new V3(),.24,0x5affae);this.marker.visible=false;
+  },
+  step(dt){
+    if(this.done())return;
+    const l=ARMS[1],r=ARMS[2],p=r.tip;
+    GM.progress=['同定','誘導・切開','誘導・剝離','自由・切開','自由・剝離'][this.phase]+' '+this.index+'/'+(this.phase?9:3);
+    if(!this.phase){
+      const [name,c]=this.landmarks[this.index];
+      GM.hint='右鉗子で'+name+'の中央に触れる';
+      const near=this.landmarks.findIndex(([,v])=>v.distanceTo(p)<.85);
+      if(near>=0&&near!==this.index&&!this.hit){GM.m.missed++;UI.say('別の構造です',true);}
+      this.hit=near>=0;
+      this.hold=r.engaged&&near===this.index?this.hold+dt:0;
+      if(this.hold>.25){
+        this.hold=0;AU.ok();
+        if(++this.index===3){this.phase=1;this.index=0;this.tab.visible=true;this.pieces.forEach(o=>o.visible=true);}
+      }
+      return;
+    }
+    const cutting=this.phase%2===1, guided=this.phase<=2;
+    const tab=this.tab.position;
+    if(!l.closed || !HAND.L.present || Math.hypot(l.tip.x+5,l.tip.z)>1.6)this.lift=false;
+    else if(l.engaged&&l.tip.distanceTo(tab)<.92)this.lift=true;
+    tab.y=this.lift?clamp(l.tip.y,.65,3):.65;
+    const raised=this.lift&&tab.y>1.7&&Math.hypot(l.tip.x+5,l.tip.z)<1.6;
+    const piece=this.pieces[this.index],goal=this.marker.position;
+    goal.set(piece.position.x,cutting?1:.55,cutting?-3.2:-1.3);
+    this.marker.visible=guided;
+    GM.hint=!raised?'左で青い球をつかみ、真上に引き上げる':cutting?'右を閉じ、膜の奥の縁を左から右へ':'右を開き、膜の手前の縁を左から右へ';
+    const contact=this.samples.some(v=>v.distanceToSquared(p)<.42*.42);
+    if(contact&&!this.hit){GM.m.missed++;UI.say('血管に接触しました',true);}
+    this.hit=contact;
+    if(!raised||!r.engaged||r.closed!==cutting||p.distanceTo(goal)>.66||contact)return;
+    if(cutting){piece.material.color.setHex(0xf6c675);piece.scale.z=.68;piece.position.z=-1.84;}
+    else piece.visible=false;
+    AU.tick();
+    if(++this.index===9){
+      this.index=0;this.phase++;AU.ok();this.marker.visible=false;
+      if(this.phase===3){
+        this.lift=false;tab.y=.65;
+        for(const o of this.pieces){o.visible=true;o.material.color.setHex(0xe69887);o.scale.z=1;o.position.z=-2.2;}
+      }
+    }
+  },
+  done(){return this.phase===5;}
+};
+
 const GM = { task: null, time: 0, clock: 0, hint: '', progress: '', big: null, m: null, ws: { L: [], R: [] }, wsT: 0, objs: [], built: [] };
 function newMetrics() { return { time: 0, eom: 0, camEom: 0, coll: 0, envT: 0, force: 0, oov: 0, drops: 0, missed: 0, energyBad: 0, wrongPedal: 0, crit: 0, contactT: 0, camMoves: 0, extra: {} }; }
 GM.m = newMetrics();
 const GAME = {
   state: 'menu', xrOK: false, countT: 0, last: 0, collOn: {}, envOn: {}, forceOn: {}, oovOn: {}, focus: 14,
   init() {
-    UI.init(); EMU.init(); resize(); makeRTs();
+    UI.init(); EMU.init(); resize();
     for (const s of ['L', 'R']) {
       const g = new THREE.BufferGeometry().setFromPoints([new V3(0, 0, 0), new V3(0, 0, -1)]);
       const line = new THREE.Line(g, new THREE.LineBasicMaterial({ color: s === 'L' ? 0x45bdf5 : 0xffc23d }));
@@ -2035,7 +2315,7 @@ const GAME = {
       }).catch(() => {});
     } else { note.style.display = 'block'; note.textContent = 'このブラウザではVRを使えません（Quest 2のブラウザで開いてください）。PCでは簡易操作で試せます。'; }
     renderer.xr.addEventListener('sessionstart', () => { INPUT.mode = 'xr'; VR.recentered = false; $('vrBtn').style.display = 'none'; $('envNote').style.display = 'none'; renderer.xr.setFoveation && renderer.xr.setFoveation(0.4); UI.dirty = true; });
-    renderer.xr.addEventListener('sessionend', () => { INPUT.mode = 'emu'; $('vrBtn').style.display = this.xrOK ? 'block' : 'none'; resize(); UI.dirty = true; });
+    renderer.xr.addEventListener('sessionend', () => { if(this.state==='play') this.pauseToggle(); for(const h of Object.values(HAND))loseHand(h); INPUT.mode = 'emu'; $('vrBtn').style.display = this.xrOK ? 'block' : 'none'; resize(); UI.dirty = true; });
   },
   async enterVR() {
     AU.init();
@@ -2046,15 +2326,17 @@ const GAME = {
     } catch (e) { $('envNote').style.display = 'block'; $('envNote').textContent = 'VRを開始できませんでした：' + e.message; }
   },
   // 頭の正面にビューアを置く
-  recenter() {
-    const cam = renderer.xr.getCamera(); cam.updateMatrixWorld(true);
-    const p = new V3().setFromMatrixPosition(cam.matrixWorld), q = new QT().setFromRotationMatrix(cam.matrixWorld);
-    const f = new V3(0, 0, -1).applyQuaternion(q); f.y = 0; if (f.lengthSq() < 1e-6) f.set(0, 0, -1); f.normalize();
+  recenter(frame) {
+    const pose = frame?.getViewerPose(renderer.xr.getReferenceSpace());
+    if (!pose) return;
+    const p = pose.transform.position, q = pose.transform.orientation;
+    for (const h of Object.values(HAND)) loseHand(h);
+    const f = new V3(0, 0, -1).applyQuaternion(new QT(q.x,q.y,q.z,q.w)); f.y = 0; if (f.lengthSq() < 1e-6) f.set(0, 0, -1); f.normalize();
     VR.root.position.copy(p); VR.root.rotation.set(0, Math.atan2(-f.x, -f.z), 0); VR.root.updateMatrixWorld(true);
     VR.recentered = true;
   },
   applySettings(k) {
-    if (k === 'quality') makeRTs();
+    if (k === 'quality' && rtL) makeRTs();
     if (k === 'screenDist') layoutScreen();
     UI.dirty = true;
   },
@@ -2080,7 +2362,7 @@ const GAME = {
       a.kin(); a.qCmd.copy(a.q); a.prevTip.copy(a.tip);
     }
     SCOPE.path = 0;
-    UI.show(null); this.state = 'count'; this.countT = 3.0; UI.say('手を楽な位置に置いてください');
+    UI.show(null); this.state = 'count'; this.countT = 3.0; UI.say('グリップを離し、両手を楽な位置に置いてください');
   },
   pauseToggle() { if (this.state === 'play') { this.state = 'pause'; UI.show('pause'); } else if (this.state === 'pause') this.resume(); },
   resume() { this.state = 'play'; UI.show(null); for (const id of [1, 2, 3]) ARMS[id].engaged = false; },
@@ -2107,7 +2389,7 @@ const GAME = {
   frame(tms, xrFrame) {
     const now = tms / 1000, dtR = Math.min(0.1, Math.max(0, now - (this.last || now))); this.last = now;
     const xr = renderer.xr.isPresenting;
-    if (xr) { if (!VR.recentered) this.recenter(); readXR(xrFrame); }
+    if (xr) { if (!VR.recentered) this.recenter(xrFrame); readXR(VR.recentered ? xrFrame : null); }
     // テストでは1回の描画あたり複数回進める
     const n = this.sub || 1;
     for (let k = 0; k < n; k++) this.tick(n > 1 ? 1 / 30 : Math.min(dtR, 1 / 30), n > 1 ? 1 / 30 : dtR, xr);
@@ -2192,6 +2474,16 @@ const GAME = {
     ecam.focus = this.focus; ecam.aspect = 1.6; ecam.updateProjectionMatrix();
     renderer.shadowMap.needsUpdate = true;
     if (xr) {
+      if (S.immersive) {
+        if (!UI.open && GM.task) renderField();
+        else {
+          VR.screen.visible = false; VR.menu.visible = UI.open;
+          renderer.render(VS, roomEye);
+        }
+        return;
+      }
+      VR.screen.visible = true;
+      if (!rtL) makeRTs();
       stereo.eyeSep = 0.55 * S.stereo; stereo.aspect = 1; stereo.update(ecam);
       const xrRT = renderer.getRenderTarget();
       renderer.xr.enabled = false;
@@ -2200,7 +2492,7 @@ const GAME = {
       renderer.xr.enabled = true; renderer.setRenderTarget(xrRT);
       const play = this.state === 'play' || this.state === 'count' || this.state === 'pause';
       VR.hud.visible = play; VR.menu.visible = UI.open;
-      renderer.render(VS, renderer.xr.getCamera());
+      renderer.render(VS, roomEye);
     } else {
       const r = UI.rect, w = window.innerWidth, h = window.innerHeight;
       renderer.setScissorTest(false); renderer.setViewport(0, 0, w, h); renderer.setClearColor(0x05080a, 1); renderer.clear();
