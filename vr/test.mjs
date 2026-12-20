@@ -6,7 +6,7 @@ assert.equal(THREE.REVISION,'160');
 const html=readFileSync(new URL('index.html',import.meta.url),'utf8');
 const code=html.split("import * as THREE from 'three';")[1].split('</script>')[0]
   .replace(/^const renderer = .*$/m,'')
-  .replace(/\(function envMap\(\)[\s\S]*?\}\)\(\);/,'');
+  .replace(/function envMap\(\)[\s\S]*?\n\}\nenvMap\(\);/,'function envMap(){}');
 const setup=String.raw`
 const noop=()=>{};
 const fake=new Proxy(noop,{get:(o,k)=>k==='width'?50:fake,apply:()=>fake});
@@ -207,5 +207,18 @@ assert(SCOPE.tip.distanceTo(beforeView)<1e-6);
 assert(GM.task.ends[0].c.equals(beforeObj));
 assert.equal(GAME.state,'play');
 console.log('View reset retained task and object positions');
+const savedTime=GM.time;
+let requested=false;
+GAME.suspendGraphics({preventDefault(){requested=true}});
+assert(requested && GAME.graphicsLost);
+GAME.frame(1000,frame);
+GAME.pauseToggle();
+assert.equal(GAME.state,'pause');
+assert.equal(GM.time,savedTime);
+GAME.restoreGraphics();
+assert(!GAME.graphicsLost);
+assert.equal(GAME.state,'pause');
+assert(GM.task.ends[0].c.equals(beforeObj));
+console.log('Simulated WebGL interruption preserved the paused task');
 `;
 new Function("THREE","assert",setup+code+checks)(THREE,assert);
