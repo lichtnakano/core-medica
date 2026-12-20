@@ -57,7 +57,7 @@ for(const [i,it] of t.ends.entries()){
 for(const n of [2,-1]){
  ARMS[2].tip.set(0,2,0);
  for(let i=0;i<=Math.abs(n)*60;i++){
- const a=Math.PI+Math.sign(n)*i*Math.PI/30;
+ t.sync(.016);const a=Math.PI+Math.sign(n)*i*Math.PI/30;
  ARMS[1].tip.set(2*Math.cos(a),2,2*Math.sin(a));t.step(.016);
  }
  assert(t.pull);ARMS[1].tip.x=-7;t.step(.016);
@@ -71,8 +71,45 @@ for(let phase=1;phase<=4;phase++){
  const cut=phase%2===1;
  ARMS[1].closed=true;ARMS[1].tip.copy(t.tab.position);t.step(.016);ARMS[1].tip.y=2;
  ARMS[2].closed=cut;
- for(let i=-4;i<=4;i++){ARMS[2].tip.set(i,cut?1:.55,cut?-3.2:-1.3);t.step(.016)}
+ for(let i=-4;i<=4;i++){ARMS[2].tip.set(i,cut?1:1.18,cut?-3.2:-1.3);t.step(.016)}
 }
 assert(t.done());console.log('3 tasks passed');
+GAME.start('knot');t=GM.task;
+const [left,right]=t.ends;
+for(const hz of [36,72,90,120]){
+ left.cord.reset=true;
+ for(let i=0;i<hz;i++)t.sync(1/hz);
+ assert(left.cord.p[0].equals(left.eyelet.position));
+ assert(left.cord.p.at(-1).equals(left.c));
+ assert(left.cord.p.slice(1,-1).every(p=>p.y>=.046));
+ assert(left.cord.mesh.geometry.attributes.position.array.every(Number.isFinite));
+}
+left.c.y=9; GAME.state='play'; t.sync(1/72);assert(t.tightTime>0);
+const a=ARMS[1];
+a.tip.set(0,3,0);a.q.identity();a.dir.set(0,0,1);
+const ball={graspDist:p=>p.distanceTo(new V3(0,3,-.5))};
+assert(GRAB.margin(a,ball)<.065);
+a.tip.y+=.38;assert(GRAB.margin(a,ball)>.21);
+a.tip.y=.23;a.jaw=1;assert(ENV.push(a)>.1);
+assert(a.jawPoint(-1,1,new V3()).y>.11);
+GAME.start('ep2');t=GM.task;
+t.prog=.75;t.step(.016);assert.equal(t.prog,0);
+const previous=t.fill;t.next();assert(!previous.visible);
+GAME.start('rail');t=GM.task;
+const pair=t.st[0];t.finishPass({E:pair.a,X:pair.b});
+t.N.c.set(20,3,0); GAME.state='play'; t.sync(.02);assert(t.tightTime>0);
+assert(t.strand.mesh.geometry.attributes.normal.array.every(Number.isFinite));
+GAME.start('hernia');t=GM.task;
+S.assist=false;t.phase=1;t.lift=true;t.pieces.forEach(p=>p.visible=true);
+HAND.L.present=true;a.tip.set(-5,2,0);a.closed=true;a.engaged=true;
+const b=ARMS[2];b.engaged=true;b.closed=false;b.tip.set(-4,1,-3.2);
+t.step(.016);b.closed=true;t.step(.016);assert.equal(t.index,1);
+b.tip.x=-3;t.step(.016);assert.equal(t.index,1);
+assert(t.pieces[1].geometry.attributes.position.array.some((x,i)=>x!==t.pieces[1].userData.rest[i]));
+b.closed=false;t.step(.016);b.closed=true;t.step(.016);assert.equal(t.index,2);
+GAME.state='play';HAND.L.present=HAND.R.present=false;
+for(let i=0;i<36;i++)GAME.tick(1/72,1/72,true);
+assert.equal(GAME.state,'pause');
+console.log('Suture / jaws / energy / traction / precision / tracking passed');
 `;
 new Function("THREE","assert",setup+code+checks)(THREE,assert);
