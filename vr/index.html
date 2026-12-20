@@ -232,7 +232,24 @@ const SCOPE = {
     }
     const prev = _v5.copy(this.tip);
     this.tip.copy(this.port).addScaledVector(this.dir, this.ins);
-    if (dt > 0) this.path += prev.distanceTo(this.tip);
+
+    // カメラを押し込み過ぎても床面・ドームの内側に入れない。
+    if(dt>0&&this.dir.y<0){
+      let minY=-8.4;
+      for(const c of ENV.list)if(c.t==='plane'&&(!c.ext||c.ext(this.tip)))minY=Math.max(minY,c.p.y+.7);
+      if(this.tip.y<minY){
+        this.ins=clamp((minY-this.port.y)/this.dir.y,this.minIns,this.maxIns);
+        this.tip.copy(this.port).addScaledVector(this.dir,this.ins);
+      }
+      for(const c of ENV.list)if(c.t==='sphere'&&!c.hollow){
+        const v=_v1.subVectors(this.port,c.c),b=v.dot(this.dir),disc=b*b-v.lengthSq()+(c.r+.7)**2;
+        if(disc>0&&b<0){
+          this.ins=Math.min(this.ins,Math.max(this.minIns,-b-Math.sqrt(disc)));
+          this.tip.copy(this.port).addScaledVector(this.dir,this.ins);
+        }
+      }
+    }
+    if(dt>0)this.path+=prev.distanceTo(this.tip);
     // 軸の座標系：z＝後ろ（−dir）、上＝世界の上に近い向き、そこから光軸まわりにroll
     const back = _v1.copy(this.dir).negate();
     const up0 = Math.abs(back.y) > 0.97 ? _v2.set(0, 0, -1) : _v2.set(0, 1, 0);
@@ -295,8 +312,30 @@ function renderField() {
   overlay.scale.set(height * ecam.aspect, height, 1);
   overlay.position.copy(SCOPE.tip).addScaledVector(SCOPE.viewDir(_v1), distance);
   overlay.quaternion.copy(SCOPE.q);
-  overlay.visible = true;
-  try { renderer.render(ES,eye); } finally { overlay.visible=false; }
+  overlay.visible = !UI.open;
+  // 追跡喪失による自動停止でも術野を保持。メニューの当たり判定は基準空間のまま。
+  if(!VR.pause){
+    VR.pause=new THREE.Group();ES.add(VR.pause);
+    for(const source of [VR.menu,VR.rays.L,VR.rays.R]){
+      const clone=source.clone();
+      clone.material=source.material.clone();
+      clone.material.depthTest=false;clone.material.depthWrite=false;
+      clone.material.transparent=true;clone.renderOrder=source===VR.menu?110:111;
+      clone.frustumCulled=false;clone.matrixAutoUpdate=false;
+      VR.pause.add(clone);
+    }
+  }
+  VR.pause.visible=UI.open;
+  if(UI.open){
+    [VR.menu,VR.rays.L,VR.rays.R].forEach((source,i)=>{
+      const obj=VR.pause.children[i];
+      source.updateWorldMatrix(true,false);
+      obj.visible=!i||source.visible;
+      obj.matrix.multiplyMatrices(rig.matrixWorld,source.matrixWorld);
+      obj.matrixWorldNeedsUpdate=true;
+    });
+  }
+  try { renderer.render(ES,eye); } finally { overlay.visible=false; VR.pause.visible=false; }
 }
 (function buildRoom() {
   const floorM = new THREE.MeshBasicMaterial({ color: 0x121a1f });
@@ -336,20 +375,131 @@ window.addEventListener('resize', resize);
    手首（顎の付け根の後ろ）からポートへ向かう直線がシャフトで、
    顎の向きとシャフトのなす角が手首の曲がり（最大90°）。
    ============================================================ */
-const TOOLS = {
-  CAD: { name: 'カディエール鉗子', short: 'カディエール', jaw: 1.25, w: 0.16, open: 0.5, curve: 0, energy: null, fen: true },
-  LND: { name: 'ラージニードルドライバー', short: 'ニードルドライバー', jaw: 0.95, w: 0.2, open: 0.4, curve: 0, energy: null },
-  MAR: { name: 'メリーランドバイポーラ鉗子', short: 'バイポーラ', jaw: 1.1, w: 0.15, open: 0.5, curve: 0.28, energy: 'bipolar' },
-  MCS: { name: 'モノポーラ曲剪刀', short: 'モノポーラ剪刀', jaw: 1.1, w: 0.12, open: 0.42, curve: 0.26, energy: 'mono', scissors: true },
-  TUG: { name: 'チップアップ把持鉗子', short: 'チップアップ', jaw: 1.5, w: 0.18, open: 0.42, curve: 0, energy: null, fen: true },
+// Intuitive X/Xi 8 mm, 1075017E pp.23–24。単位はcm。開き角は左右の合計。
+// 幅、厚さ、曲率、関節寸法は写真に基づく近似。長さ方向の比率で輪郭を補間する。
+function instrument(name,short,part,mm,degrees,width,profile,other={}){
+  return {name,short,part,jaw:mm/10,open:degrees*DEG/2,w:width,profile,curve:0,energy:null,...other};
+}
+const TOOLS={
+  CAD:instrument('カディエール鉗子','カディエール',471049,20,30,.208,
+    [[0,.93,.21],[.16,1,.17],[.42,.98,.135],[.88,.98,.12],[.975,.87,.108],[1,.68,.09]]),
+  LND:instrument('ラージニードルドライバー','持針器',471006,10,30,.212,
+    [[0,1,.208],[.23,1,.186],[.52,.92,.154],[.92,.72,.111],[1,.55,.083]]),
+  MAR:instrument('メリーランドバイポーラ鉗子','バイポーラ',471172,20,45,.186,
+    [[0,1,.19],[.2,.88,.14],[.56,.61,.108],[.88,.36,.079],[1,.21,.055]],
+    {curve:.415,energy:'bipolar'}),
+  MCS:instrument('モノポーラ曲剪刀','曲剪刀',470179,13,29,.091,
+    [[0,1,.207],[.25,.77,.185],[.7,.56,.133],[.94,.35,.072],[1,.13,.033]],
+    {curve:.267,energy:'mono',scissors:true}),
+  TUG:instrument('チップアップ有窓把持鉗子','チップアップ',470347,32,60,.235,
+    [[0,.88,.21],[.16,.82,.136],[.38,.88,.105],[.75,1,.083],[.93,1,.095],[1,.75,.09]],{fen:true})
 };
-const LINK = 0.4, BEND_MAX = 90 * DEG, SHAFT_R = 0.4;
+const LINK=.71,BEND_MAX=90*DEG,SHAFT_R=.4;
+function section(T,t,k){
+  const p=T.profile;
+  for(let i=1;i<p.length;i++){
+    const a=p[i-1],b=p[i];
+    if(t<=b[0])return lerp(a[k],b[k],clamp((t-a[0])/(b[0]-a[0]),0,1));
+  }
+  return p.at(-1)[k];
+}
+function rise(T,t){return T.fen ? .215*Math.pow(Math.max(0,(t-.67)/.33),2):0;}
+function sweepX(T,t,side=0){
+  return T.curve*t*t*(.38+.62*t)+(T.scissors?side*T.w*section(T,t,1)*.84:0);
+}
+// 顎断面を長軸に沿って掃引。外縁を面取りし、有窓型では内側の壁も形成する。
+function jawGeometry(T,side){
+  const g=new THREE.BufferGeometry(),xyz=[],indices=[];
+  const contour=[[-.78,0],[.78,0],[1,.16],[1,.76],[.75,1],[-.75,1],[-1,.76],[-1,.16]];
+  function strip(begin,end,intervals,lane){
+    const start=xyz.length/3;
+    for(let j=0;j<=intervals;j++){
+      const t=lerp(begin,end,j/intervals),w=T.w*section(T,t,1),h=section(T,t,2);
+      const hole=lane ? .58*Math.pow(Math.max(0,Math.sin(Math.PI*j/intervals)),.24):0;
+      const half=lane?(1-hole)*.5:1,offset=lane*(1+hole)*.5;
+      for(const [x,y] of contour){
+        const blade=T.scissors ? .1+.9*y:1;
+        const xx=T.scissors?side*(x*blade+.84*blade):offset+x*half;
+        xyz.push(sweepX(T,t)+xx*w,rise(T,t)+side*y*h,t*T.jaw);
+      }
+      const a=start+8*j;
+      if(j>0)for(let k=0;k<8;k++){
+        const b=a+k,c=a+(k+1)%8;
+        indices.push(b-8,c-8,b,c-8,c,b);
+      }
+      if(j===0||j===intervals)for(let k=1;k<7;k++){
+        if(j===0)indices.push(a,a+k+1,a+k);else indices.push(a,a+k,a+k+1);
+      }
+    }
+  }
+  if(T.fen){
+    strip(0,.16,4,0);strip(.16,.91,23,-1);strip(.16,.91,23,1);strip(.91,1,5,0);
+  }else strip(0,1,30,0);
+  if(side<0)for(let i=0;i<indices.length;i+=3)[indices[i],indices[i+1]]=[indices[i+1],indices[i]];
+  g.setAttribute('position',new THREE.Float32BufferAttribute(xyz,3));g.setIndex(indices);
+  g.computeVertexNormals();g.computeBoundingSphere();return g;
+}
+function jawMesh(T,side,steel,contact){
+  const jaw=mkMesh(jawGeometry(T,side),steel,true,false);
+  if(T.scissors){
+    const pts=Array.from({length:22},(_,i)=>{
+      const t=.12+.873*i/21;
+      return new V3(sweepX(T,t),0,t*T.jaw);
+    });
+    jaw.add(mkMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts),24,.011,6),contact,false));
+    return jaw;
+  }
+  const count=T===TOOLS.LND?16:T.fen?28:22;
+  const lines=T.fen||T===TOOLS.LND?2:1;
+  const teeth=new THREE.InstancedMesh(new THREE.BoxGeometry(1,.014,.019),contact,count*lines);
+  const m=new THREE.Matrix4(),scale=new V3();
+  for(let i=0;i<count;i++){
+    const t=.212+.748*i/(count-1),w=T.w*section(T,t,1);
+    for(let k=0;k<lines;k++){
+      const sign=k?1:-1;
+      const width=T.fen ? .31:1.56;
+      m.makeRotationY(T===TOOLS.LND?sign*.20:0).scale(scale.set(w*width,1,1));
+      m.setPosition(sweepX(T,t)+(T.fen?sign*.79*w:0),rise(T,t)-side*.003,t*T.jaw);
+      teeth.setMatrixAt(i*lines+k,m);
+    }
+  }
+  jaw.add(teeth);
+  if(T===TOOLS.CAD){
+    const channel=mkMesh(new THREE.CapsuleGeometry(.043,1.23,4,8),mat(0x394044,{metalness:.57}),false);
+    channel.rotation.x=Math.PI/2;channel.position.set(0,side*.108,1.128);jaw.add(channel);
+  }
+  return jaw;
+}
 const ARM_COL = { 1: 0x3aa0ff, 2: 0xffc21a, 3: 0x34d399 };
+function batchFittings(group){
+  const batches=new Map();
+  for(const o of group.children){
+    if(!o.isMesh||o.isInstancedMesh||o.children.length)continue;
+    if(!batches.has(o.material))batches.set(o.material,[]);
+    batches.get(o.material).push(o);
+  }
+  for(const [material,items] of batches){
+    if(items.length<2)continue;
+    const pos=[],nor=[],indices=[];
+    for(const part of items){
+      part.updateMatrix();
+      const geo=part.geometry.applyMatrix4(part.matrix),offset=pos.length/3;
+      pos.push(...geo.attributes.position.array);nor.push(...geo.attributes.normal.array);
+      for(const id of geo.index.array)indices.push(id+offset);
+      group.remove(part);geo.dispose();
+    }
+    const geo=new THREE.BufferGeometry();
+    geo.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+    geo.setAttribute('normal',new THREE.Float32BufferAttribute(nor,3));
+    geo.setIndex(indices);
+    group.add(mkMesh(geo,material,false,false));
+  }
+}
 class Arm {
   constructor(id) {
     this.id = id; this.port = new V3(); this.type = 'CAD'; this.T = TOOLS.CAD;
     this.tip = new V3(); this.q = new QT(); this.cmd = new V3(); this.qCmd = new QT();
-    this.dir = new V3(0, 0, -1); this.sdir = new V3(0, 0, -1); this.bend = 0;
+    this.spanDir=new V3(0,0,-1); this.hingeX=new V3(); this.hingeY=new V3(); this.dir = new V3(0, 0, -1); this.sdir = new V3(0, 0, -1); this.bend = 0;
     this.engaged = false; this.h0 = new V3(); this.tip0 = new V3(); this.qBlend = new QT(); this.qRel = new QT(); this.qHand0 = new QT(); this.qTool0 = new QT();
     this.jaw = 1; this.closed = false; this.holding = null; this.holdJaw = 0;
     this.energy = null; this.alignErr = 0; this.side = null; this.active = false; this.inUse = false;
@@ -364,89 +514,79 @@ class Arm {
     const metal = mat(0x7b858c, { metalness: 0.55, roughness: 0.35 }), dark = mat(0x1a2024, { metalness: 0.25, roughness: 0.45 });
     const jawM=mat(T.scissors?0xe6ebef:this.type==='LND'?0xb6aa8b:0xc8d1d6,
       {metalness:.83,roughness:T.scissors ? .17:.29});
-    this.shaft = mkMesh(new THREE.CylinderGeometry(SHAFT_R, SHAFT_R, 1, 20, 1, true), metal, true, false); g.add(this.shaft);
-    this.band = mkMesh(new THREE.CylinderGeometry(SHAFT_R + 0.01, SHAFT_R + 0.01, 0.45, 20), mat(ARM_COL[this.id] || 0x999999, { roughness: 0.4 }), true, false); g.add(this.band);
-    if (T.energy) { this.eband = mkMesh(new THREE.CylinderGeometry(SHAFT_R + 0.012, SHAFT_R + 0.012, 0.22, 20), mat(T.energy === 'bipolar' ? 0x2563eb : 0xf59e0b, { roughness: 0.4 }), true, false); g.add(this.eband); } else this.eband = null;
-    this.link = mkMesh(new THREE.CylinderGeometry(0.33, 0.38, 1, 16), dark, true, false); g.add(this.link);
-    this.joint = mkMesh(new THREE.SphereGeometry(0.34, 16, 12), dark, true, false); g.add(this.joint);
-    const head = this.head = new THREE.Group(); g.add(head);                         // 原点＝顎の付け根、局所z＝顎の向き
-    const cl = mkMesh(new THREE.CylinderGeometry(0.28, 0.32, LINK, 14), dark, true, false); cl.rotation.x = Math.PI / 2; cl.position.z = -LINK / 2; head.add(cl);
-    // 直交する2本の関節軸、フランジ、軸端の凹み
-    for (const [z,r,axis] of [[-LINK,.16,'x'],[0,.125,'z']]) {
-      const pin = mkMesh(new THREE.CylinderGeometry(r,r,.72,20),metal);
-      pin.rotation[axis] = Math.PI/2; pin.position.z = z; head.add(pin);
-      for (const sign of [-1,1]) {
-        const hub = mkMesh(new THREE.CylinderGeometry(r*.54,r*.54,.018,12),dark);
-        hub.position.y = sign*.36; pin.add(hub);
-      }
-    }
-    // 屈曲する手首の左右の支持板と軸受。共通形状をまとめて描画する。
-    const cheeks=new THREE.InstancedMesh(new THREE.BoxGeometry(.064,.24,.44),metal,2);
-    const bushings=new THREE.InstancedMesh(new THREE.TorusGeometry(.122,.021,6,20),jawM,2);
-    for(let i=0;i<2;i++){
-      const sign=i*2-1;
-      cheeks.setMatrixAt(i,new THREE.Matrix4().makeTranslation(sign*.267,0,-.16));
-      bushings.setMatrixAt(i,new THREE.Matrix4().makeRotationY(Math.PI/2).setPosition(sign*.326,0,0));
-    }
-    head.add(cheeks,bushings);
-    const ribs=new THREE.InstancedMesh(new THREE.TorusGeometry(.352,.013,6,24),metal,4);
-    for(let i=0;i<4;i++)ribs.setMatrixAt(i,new THREE.Matrix4().makeRotationX(Math.PI/2)
-      .scale(new V3(1.035-.012*i,1.035-.012*i,1)).setPosition(0,-.38+.095*i,0));
-    this.link.add(ribs);
-    const collar = mkMesh(new THREE.TorusGeometry(.346,.034,8,28),metal);
-    collar.rotation.x = Math.PI/2; this.link.add(collar);
-    const L = T.jaw, mkJaw = (sgn) => {
-      // 掴み面を局所y=0に保ち、有窓型では外形の内側をくり抜く。
-      const outline = new THREE.Shape();
-      outline.moveTo(-T.w,0); outline.lineTo(T.w,0);
-      for(let k=1;k<=10;k++)outline.lineTo(T.w*(1-.036*k),L*.091*k);
-      outline.quadraticCurveTo(0,L*1.09,-T.w*.64,L*.91);
-      for(let k=9;k>=1;k--)outline.lineTo(-T.w*(1-.036*k),L*.091*k);
-      outline.closePath();
-      if (T.fen) {
-        const hole = new THREE.Path();
-        hole.absellipse(0,L*.51,T.w*.43,L*.30,0,Math.PI*2,true);
-        outline.holes.push(hole);
-      }
-      const geo = new THREE.ExtrudeGeometry(outline,{depth:T.scissors ? .055 : .105,
-        bevelThickness:.012,bevelSize:.012,bevelSegments:2,curveSegments:10});
-      geo.rotateX(Math.PI/2);
-      const p = geo.attributes.position;
-      for (let i=0;i<p.count;i++) {
-        const t = p.getZ(i)/L;
-        p.setX(i,p.getX(i)+T.curve*t*t+(T.scissors?sgn*.045:0));
-        p.setY(i,(p.getY(i)-.012)*(1-.32*t)+(this.type==='TUG' ? -sgn*.12*t*t : 0));
-      }
-      geo.computeVertexNormals();
-      const jaw = mkMesh(geo,jawM,true,false);
-      jaw.scale.y = -sgn;
-      if(T.scissors){
-        // 薄い刃の稜線を湾曲に沿わせる
-        const edge=Array.from({length:13},(_,i)=>{
-          const t=.12+i*.071;
-          return new V3(T.curve*t*t+sgn*(.045-T.w*(1-.4*t)),0,L*t);
-        });
-        jaw.add(mkMesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(edge),16,.014,5,false),
-          mat(0xf6f9ff,{metalness:.68,roughness:.13}),false));
-      }
-      if (!T.scissors) {
-        const teeth = new THREE.InstancedMesh(new THREE.BoxGeometry(1,.018,.026),metal,T.fen?20:10);
-        for(let i=0;i<10;i++){
-          const t=.21+i*.075;
-          const m=new THREE.Matrix4().makeScale(T.fen ? T.w*.26 : 2*T.w*(1-.43*t),1,1);
-          const y=-.007-(this.type==='TUG' ? sgn*.12*t*t : 0);
-          const offset=T.fen ? T.w*(.82-.35*t) : 0;
-          m.setPosition(T.curve*t*t+offset,y,t*L);
-          teeth.setMatrixAt(i,m);
-          if(T.fen)teeth.setMatrixAt(i+10,m.setPosition(-offset,y,t*L));
-        }
-        jaw.add(teeth);
-      }
-      return jaw;
+    // シャフト側と顎側の回転軸を別々の座標系に置く。
+    this.shaft=mkMesh(new THREE.CylinderGeometry(SHAFT_R,SHAFT_R,1,28),mat(0x222932,{metalness:.42,roughness:.32}),true,false);
+    g.add(this.shaft);
+    this.socket=new THREE.Group();g.add(this.socket);
+    this.bridge=new THREE.Group();g.add(this.bridge);
+    const head=this.head=new THREE.Group();g.add(head);
+    const polish=mat(0xd3dbde,{metalness:.84,roughness:.22});
+    const black=mat(0x16191d,{metalness:.18,roughness:.52});
+    const brass=mat(0x97846b,{metalness:.69,roughness:.43});
+    const barrel=(parent,r1,r2,len,z,m,axis='z',off=0)=>{
+      const part=mkMesh(new THREE.CylinderGeometry(r1,r2,len,24),m,false,false);
+      part.position.z=z;
+      if(axis==='z')part.rotation.x=Math.PI/2;
+      if(axis==='x')part.rotation.z=Math.PI/2;
+      part.position[axis]+=off;parent.add(part);return part;
     };
-    this.jA = mkJaw(1); this.jB = mkJaw(-1);
-    this.jA.userData.base = 1; this.jB.userData.base = -1;
-    head.add(this.jA, this.jB);
+    const ring=(parent,r,t,z,m)=>{
+      const part=mkMesh(new THREE.TorusGeometry(r,t,8,28),m,false,false);
+      part.position.z=z;parent.add(part);
+    };
+    const coating=T.energy?black:metal;
+    barrel(this.socket,.346,.398,.48,-.495,coating);
+    barrel(this.socket,.409,.409,.108,-.8,mat(ARM_COL[this.id]));
+    ring(this.socket,.381,.024,-.716,polish);
+    ring(this.socket,.362,.016,-.48,dark);
+    if(T.energy)barrel(this.socket,.409,.409,.068,-.98,mat(T.scissors?0xe5a42d:0x287bb3));
+    // 軸端は円筒に重ねた座金と同心円状のピンで表現する。
+    function pivot(parent,axis,z,r,span){
+      barrel(parent,r,r,span,z,polish,axis);
+      for(const s of [-1,1]){
+        barrel(parent,r*.69,r*.69,.014,z,dark,axis,s*span/2);
+        barrel(parent,r*.45,r*.45,.017,z,metal,axis,s*(span/2+.004));
+      }
+    }
+    function fork(parent,axis,z,offset,len,material){
+      const ears=new THREE.InstancedMesh(new THREE.CapsuleGeometry(.168,len,5,12),material,2);
+      for(const [i,side] of [-1,1].entries()){
+        const sc=axis==='x'?new V3(.33,1,1):new V3(1,1,.33);
+        const m=new THREE.Matrix4().makeRotationX(Math.PI/2).scale(sc);
+        const p=new V3(0,0,z);p[axis]=side*offset;
+        ears.setMatrixAt(i,m.setPosition(p));
+      }
+      parent.add(ears);
+    }
+    fork(this.socket,'y',-.18,.265,.41,coating);
+    pivot(this.bridge,'y',0,.14,.677);
+    barrel(this.bridge,.225,.227,.416,.285,coating);
+    fork(this.bridge,'x',LINK-.148,.235,.35,coating);
+    pivot(head,'x',0,.138,.621);
+    if(T.scissors){
+      // 先端カバーの分割した襞。関節を曲げても各軸に追随する。
+      barrel(this.socket,.369,.4,.57,-.246,black);
+      barrel(this.bridge,.322,.353,.73,.309,black);
+      for(let i=0;i<4;i++)ring(this.bridge,.342-.009*i,.029,.07+.131*i,black);
+      barrel(head,.245,.326,.34,-.012,black);
+    }else if(T===TOOLS.MAR){
+      barrel(head,.185,.284,.32,.055,black);
+      ring(this.bridge,.235,.031,.21,black);
+    }else{
+      const wheel=barrel(this.bridge,.207,.207,.308,0,dark,'y');
+      for(const s of [-1,1]){
+        const groove=mkMesh(new THREE.TorusGeometry(.208,.018,7,22),polish,false);
+        groove.rotation.x=Math.PI/2;groove.position.y=s*.093;wheel.add(groove);
+      }
+    }
+    // 同じ部材の金具は可動部ごとに結合し、描画命令を削減する。
+    for(const part of [this.socket,this.bridge,head])batchFittings(part);
+    const L=T.jaw;
+    this.jA=jawMesh(T,1,jawM,T===TOOLS.LND?brass:polish);
+    this.jB=jawMesh(T,-1,jawM,T===TOOLS.LND?brass:polish);
+    head.add(this.jA,this.jB);
+    // Three r160 の両眼共通の視錐台では、拡大した親を持つ近接物が欠ける場合がある。
+    g.traverse(o=>{if(o.isMesh)o.frustumCulled=false;});
     // 通電の光
     this.glow = new THREE.Mesh(new THREE.SphereGeometry(0.42, 14, 10), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
     g.add(this.glow);
@@ -466,58 +606,71 @@ class Arm {
   place(tip, q) {
     this.tip.copy(tip); this.cmd.copy(tip); this.prevTip.copy(tip);
     if (q) this.q.copy(q); else this.straightQ(this.q);
-    this.qCmd.copy(this.q); this.engaged = false; this.holding = null; this.closed = this._wasClosed = this.gripMis = false; this.jaw = 1; this.energy = null; this.force = 0;
+    this.extraPen=0; this.qCmd.copy(this.q); this.engaged = false; this.holding = null; this.closed = this._wasClosed = this.gripMis = false; this.jaw = 1; this.energy = null; this.force = 0;
     this.kin();
   }
   // 手首の可動域とシャフトの向きを更新
   kin() {
-    const j = axisOf(this.q, AXZ, this.dir);
-    for (let it = 0; it < 3; it++) {
-      const W = _v1.copy(this.tip).addScaledVector(j, -(this.T.jaw + LINK));
-      const s = this.sdir.copy(W).sub(this.port).normalize();
-      const b = Math.acos(clamp(s.dot(j), -1, 1));
-      this.bend = Math.min(b, BEND_MAX);
-      if (b <= BEND_MAX + 1e-4) break;
-      const ax = _v2.crossVectors(j, s); if (ax.lengthSq() < 1e-9) ax.set(1, 0, 0); ax.normalize();
-      this.q.premultiply(_q1.setFromAxisAngle(ax, b - BEND_MAX)).normalize();
-      axisOf(this.q, AXZ, j);
+    // 指令点を閉じた顎の先端に置き、弯曲した顎でも操作点がずれないようにする。
+    for(let i=0;i<5;i++){
+      const j=axisOf(this.q,AXZ,this.dir),x=axisOf(this.q,AXX,this.hingeX);
+      const delta=this.headPos(_v1).sub(this.port);
+      const b=this.spanDir.copy(delta).addScaledVector(x,-delta.dot(x));
+      if(b.lengthSq()<1e-8)b.copy(j);
+      b.normalize();
+      this.hingeY.crossVectors(b,x).normalize();
+      const s=this.sdir.copy(delta).addScaledVector(b,-LINK).normalize();
+      if(s.lengthSq()<1e-8)s.copy(j);
+      const bend=Math.acos(clamp(s.dot(j),-1,1));
+      this.bend=Math.min(bend,BEND_MAX);
+      if(bend<=BEND_MAX+.0001||i===4)break;
+      const ax=_v2.crossVectors(j,s);
+      if(ax.lengthSq()<1e-9)ax.copy(x);
+      this.q.premultiply(_q1.setFromAxisAngle(ax.normalize(),bend-BEND_MAX)).normalize();
     }
   }
-  headPos(out) { return out.copy(this.tip).addScaledVector(this.dir, -this.T.jaw); }
-  wristPos(out) { return out.copy(this.tip).addScaledVector(this.dir, -(this.T.jaw + LINK)); }
-  // つかむ位置（顎の先から少し手前）
-  graspPt(out) { return out.copy(this.tip).addScaledVector(this.dir, -Math.min(0.45, this.T.jaw * 0.4)); }
-  // 描画と同じ開き角と湾曲を適用。顎中心線上の点を術野座標で返す。
-  jawPoint(sign,t,out,angle=this.openAngle()){
-    const z=t*this.T.jaw, y=sign*.055*(1-.32*t)+(this.type==='TUG' ? .12*t*t:0);
-    const a=-sign*angle, c=Math.cos(a),s=Math.sin(a);
-    return out.set(this.T.curve*t*t+(this.T.scissors?sign*.045:0),y*c-z*s,z*c+y*s-this.T.jaw)
+  headPos(out){
+    return out.set(-this.T.curve,-rise(this.T,1),-this.T.jaw).applyQuaternion(this.q).add(this.tip);
+  }
+  wristPos(out){return this.headPos(out).addScaledVector(this.spanDir,-LINK);}
+  midline(t,out,lateral=0){
+    const T=this.T;
+    return out.set(lateral+sweepX(T,t)-T.curve,rise(T,t)-rise(T,1),(t-1)*T.jaw)
       .applyQuaternion(this.q).add(this.tip);
   }
-  openAngle(){return Math.max(this.T.open*this.jaw,this.holding?this.holdJaw:0);}
+  graspPt(out){return this.midline(1-Math.min(.45/this.T.jaw,.4),out);}
+  jawPoint(sign,t,out,angle=this.openAngle()){
+    const T=this.T,y=rise(T,t)+sign*section(T,t,2)*.5,z=t*T.jaw;
+    const a=-sign*angle,c=Math.cos(a),sn=Math.sin(a);
+    return out.set(sweepX(T,t,sign)-T.curve,y*c-z*sn-rise(T,1),z*c+y*sn-T.jaw)
+      .applyQuaternion(this.q).add(this.tip);
+  }
+  openAngle(){return Math.min(this.T.open,Math.max(this.T.open*this.jaw,this.holding?this.holdJaw:0));}
   // 当たり判定用のカプセル（顎、手首、シャフトの先10cm）
   capsules(out) {
     const H = this.headPos(new V3()), W = this.wristPos(new V3()), Sh = W.clone().addScaledVector(this.sdir, -10);
     for(const side of [-1,1]){
       const mid=this.jawPoint(side,.55,new V3());
       out.push({a:H,b:mid,r:this.T.w,arm:this,part:'jaw'},
-        {a:mid,b:this.jawPoint(side,1,new V3()),r:this.T.w*.73,arm:this,part:'jaw'});
+        {a:mid,b:this.jawPoint(side,1,new V3()),r:this.T.w*section(this.T,.8,1),arm:this,part:'jaw'});
     }
     out.push({ a: H, b: W, r: 0.33, arm: this, part: 'wrist' }, { a: W, b: Sh, r: SHAFT_R, arm: this, part: 'shaft' });
     return out;
   }
   render() {
-    const P = this.tip, j = this.dir, s = this.sdir;
+    const P=this.tip,s=this.sdir;
     const H = this.headPos(_v1);
     this.head.position.copy(H); this.head.quaternion.copy(this.q);
-    const Wj = _v2.copy(H).addScaledVector(j, -LINK);
-    this.joint.position.copy(Wj);
-    const E = _v3.copy(Wj).addScaledVector(s, -0.6);
-    this.link.position.copy(E).add(Wj).multiplyScalar(0.5); this.link.scale.set(1, 0.6, 1); this.link.quaternion.setFromUnitVectors(AXY, s);
-    const len = E.distanceTo(this.port);
-    this.shaft.position.copy(E).add(this.port).multiplyScalar(0.5); this.shaft.scale.set(1, Math.max(0.01, len), 1); this.shaft.quaternion.setFromUnitVectors(AXY, s);
-    this.band.position.copy(E).addScaledVector(s, -0.9); this.band.quaternion.setFromUnitVectors(AXY, s);
-    if (this.eband) { this.eband.position.copy(E).addScaledVector(s, -1.35); this.eband.quaternion.setFromUnitVectors(AXY, s); }
+    const Wj=this.wristPos(_v2);
+    this.bridge.position.copy(Wj);
+    this.bridge.quaternion.setFromRotationMatrix(_m4.makeBasis(this.hingeX,this.hingeY,this.spanDir));
+    const sx=_v3.crossVectors(this.hingeY,s).normalize();
+    this.socket.position.copy(Wj);
+    this.socket.quaternion.setFromRotationMatrix(_m4.makeBasis(sx,this.hingeY,s));
+    const end=_v4.copy(Wj).addScaledVector(s,-.69);
+    this.shaft.position.copy(end).lerp(this.port,.5);
+    this.shaft.scale.set(1,Math.max(.01,end.distanceTo(this.port)),1);
+    this.shaft.quaternion.setFromUnitVectors(AXY,s);
     // 顎の開き：トリガーで閉じる。物をつかんでいるときはその太さで止まる
     const a = this.openAngle();
     this.jA.rotation.x = -a; this.jB.rotation.x = a;
@@ -579,8 +732,10 @@ function readXR(frame, dt=1/72) {
     seen[side] = true; h.src = src; h.space = space;
     const {position:p, orientation:o} = gp.transform;
     const {position:rpp, orientation:r} = (ray || gp).transform;
+    if(![p.x,p.y,p.z,o.x,o.y,o.z,o.w,rpp.x,rpp.y,rpp.z,r.x,r.y,r.z,r.w].every(Number.isFinite)||
+       Math.hypot(o.x,o.y,o.z,o.w)<.5){seen[side]=false;continue;}
     const pos=VR.root.worldToLocal(_v1.set(p.x,p.y,p.z));
-    const rot=_q2.set(o.x,o.y,o.z,o.w).premultiply(qRootInv);
+    const rot=_q2.set(o.x,o.y,o.z,o.w).normalize().premultiply(qRootInv);
     // 静止時だけ平滑化を強める。追跡再開・クラッチ中・大きな動きでは遅延させない。
     if(S.steady && h.present && GAME.state==='play' && CTRL.armOf(side).engaged && dt>0){
       const gain=x=>1-Math.exp(-dt*(24+190*x));
@@ -617,6 +772,7 @@ const EMU = {
       if (INPUT.mode !== 'emu') return;
       if (e.code === 'Tab') { e.preventDefault(); this.act = this.act === 'R' ? 'L' : 'R'; }
       if (e.code === 'Escape') GAME.pauseToggle();
+      if (e.code === 'Home'&&!e.repeat&&GAME.state==='play'){e.preventDefault();GAME.homeView();}
       if (e.code === 'KeyV' && !e.repeat) CTRL.edge.swap = true;
       if (e.code === 'KeyB' && !e.repeat) CTRL.edge.scope = true;
       this.keys.add(e.code); if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
@@ -751,6 +907,11 @@ const CTRL = {
     const swapPress = press(R, 'lo') || this.edge.swap, scopePress = press(R, 'hi') || this.edge.scope;
     this.edge.swap = this.edge.scope = false;
     // 一時停止：左スティックの押し込みを0.5秒
+    // 右スティックの長押しで進捗や把持を変えずに視野だけ戻す。
+    if(live&&R.sp&&!L.sp){
+      R.spHold+=GAME.dtR||dt;
+      if(R.spHold>=.7){R.spHold=-99; GAME.homeView();return;}
+    }else R.spHold=0;
     if (L.sp) { L.spHold += GAME.dtR || dt; if (L.spHold > 0.5 && live) { L.spHold = -99; GAME.pauseToggle(); } } else L.spHold = 0;
     for (const h of [L, R]) { h.was.lo = h.lo; h.was.hi = h.hi; h.was.sp = h.sp; }
     if (!live) { for (const id of [1, 2, 3]) { ARMS[id].engaged = false; ARMS[id].energy = null; } this.camStart = null; this.camMode = false; return; }
@@ -991,6 +1152,19 @@ const UI = {
       g.beginPath(); g.moveTo(26, 0); g.lineTo(-12, -18); g.lineTo(-12, 18); g.closePath(); g.fill(); g.restore();
       this.text(g, String(id), px - Math.cos(a) * 26, py - Math.sin(a) * 26 + 8, 22, '#ffffff', 800, 'center');
     }
+    // 落とした小物が内視鏡の画角から外れた場合のみ、向きを示す。
+    if(S.assist)for(const item of GM.objs){
+      if(!item.c||item.holder||item.wire||item.state!=='rest')continue;
+      const p=_v1.copy(item.c).applyMatrix4(ecam.matrixWorldInverse);
+      const z=Math.max(.001,-p.z),x=p.x*ecam.projectionMatrix.elements[0]/z,y=-p.y*ecam.projectionMatrix.elements[5]/z;
+      const m=Math.max(Math.abs(x),Math.abs(y),.001);
+      if(m<1&&p.z<0)continue;
+      const px=W/2+x/m*(W/2-104),py=H/2+y/m*(H/2-143);
+      const tag=item instanceof Needle?'針':item instanceof Ring?'リング':GM.task===TASKS.knot?'糸端':'物体';
+      g.fillStyle='#ffd692';g.save();g.translate(px,py);g.rotate(Math.atan2(y,x));
+      g.beginPath();g.moveTo(10,0);g.lineTo(-7,-7);g.lineTo(-7,7);g.fill();g.restore();
+      this.text(g,tag,px,py+26,18,'#ffd692',700,'center');
+    }
     // 課題ごとの表示（照準・目標の方向など）
     if (t.hud) t.hud(g, W, H);
     // 中央の知らせ
@@ -1023,7 +1197,7 @@ const UI = {
 const PAGES = {
   title(g) {
     UI.text(g, 'ROBO TRAINER VR', 640, 190, 84, '#ffffff', 800, 'center');
-    UI.text(g, 'ロボット手術コンソール・トレーナー（Quest 2）', 640, 250, 30, '#9fd8c8', 600, 'center');
+    UI.text(g, 'Quest 2　｜　8 mm 鉗子モデル　・　v4', 640, 250, 30, '#9fd8c8', 600, 'center');
     UI.wrap(g, 'Sim Nowの技能課題を参考に、コントローラーをマスターコントローラーに見立てて練習します。14種目の自主練習用です。公式のシミュレーターとは動作や採点が異なります。', 250, 320, 780, 24, 38, '#c9d8dc');
     UI.btn(g, 'list', '課題を選ぶ', 440, 450, 400, 84, () => UI.show('list'), { primary: true, size: 32 });
     UI.btn(g, 'help', '操作方法', 440, 552, 400, 72, () => UI.show('help'));
@@ -1079,9 +1253,10 @@ const PAGES = {
       ['右 A', 'アームスワップ（第3アームに切り替え）'],
       ['右 B', '30°斜視鏡の上向き・下向きの切り替え'],
       ['左スティックを長押し', '一時停止'],
+      ['右スティックを長押し', '0.7秒押し込み、課題を続けたまま開始時の視野に戻す'],
     ];
     let y = 160;
-    for (const [a, b] of rows) { UI.text(g, a, 60, y, 23, '#9ff0c8', 700); UI.wrap(g, b, 400, y, 820, 23, 30, '#e6eef0'); y += 60; }
+    for (const [a, b] of rows) { UI.text(g, a, 60, y, 23, '#9ff0c8', 700); UI.wrap(g, b, 400, y, 820, 23, 30, '#e6eef0'); y += 54; }
     UI.wrap(g, '通常はグリップを離し、手を動かします。グリップを握るとその側の鉗子が止まり、手を戻せます。相対モードでは離した位置と向きが新しい基準です。絶対モードでは半透明の目安に向きを合わせます。', 60, y + 14, 1160, 21, 30, '#9fb3b8');
     UI.btn(g, 'back', '戻る', 60, 872, 200, 62, () => UI.show(UI.data.back || 'title'));
   },
@@ -1337,8 +1512,7 @@ const GRAB = {
     for(let k=0;k<=6;k++){
       const t=.31+.11*k;
       for(const lane of [-1,0,1]){
-        point.set(lane*arm.T.w*(.8-.35*t)+arm.T.curve*t*t,0,(t-1)*arm.T.jaw)
-          .applyQuaternion(arm.q).add(arm.tip);
+        arm.midline(t,point,lane*arm.T.w*section(arm.T,t,1)*.82);
         nearest=Math.min(nearest,it.graspDist(point));
       }
     }
@@ -1357,7 +1531,7 @@ const GRAB = {
         }
         if (best) {
           if (best.holder && best.holder !== arm) { best.holder.holding = null; }
-          best.holder = arm; arm.holding = best; arm.holdJaw = best.holdJaw ?? 0.06;
+          best.holder = arm; arm.holding = best; arm.holdJaw = Math.max(best.holdJaw??.04,Math.asin(clamp((best.r??.05)/(arm.T.jaw*.73),0,1)));
           best.rel = attachRel(arm, best.c, best.q);
           if (onGrab) onGrab(best, arm);
         }
@@ -1369,6 +1543,64 @@ const GRAB = {
 
 /* ---------- 鉗子の当たり ---------- */
 // 環境：{t:'plane',p,n,ext?}／{t:'box',c,q,h}／{t:'sphere',c,r,hollow?}／{t:'wire',w}／{t:'cyl',a,b,r}
+// 把持物は鉗子の拘束を解いた後にもう一度配置する。
+// ワイヤーや組織を通した物体、扉は個々の課題の拘束に従う。
+function seatHeld(arm) {
+  const obj=arm.holding;
+  if(!obj||!obj.rel||obj.holder!==arm||obj.wire||obj.state==='tissue'||obj instanceof Door)return 0;
+  relPose(arm,obj.rel,obj.c,obj.q);
+  if(obj instanceof Needle)return 0; // 針先の刺入を平面で遮らない
+  const at=new V3(),axis=obj.axis(new V3());
+  const isRing=obj instanceof Ring;
+  let lift=0;
+  const count=isRing?18:3;
+  for(let i=0;i<count;i++){
+    if(isRing)obj.rimPt(i,count,at);
+    else at.copy(obj.c).addScaledVector(axis,(i-1)*obj.len*.5);
+    const radius=obj.r*(i===2&&!isRing?1.02:1);
+    for(const surface of ENV.list){
+      if(surface.t==='plane'&&(!surface.ext||surface.ext(at)))
+        lift=Math.max(lift,surface.p.y+radius-at.y);
+    }
+    if(GM.task===TASKS.rtt)lift=Math.max(lift,domeY(at)+radius-at.y);
+  }
+  if(lift>0){
+    arm.tip.y+=lift;
+    arm.kin();
+    relPose(arm,obj.rel,obj.c,obj.q);
+  }
+  return lift;
+}
+
+// 一度に大きく動かしても、移動経路上で把持物が扉や囲いを通り抜けないようにする。
+// 直前フレームから押し込まれた分だけ接触面の法線方向へ戻し、接線方向には滑らせる。
+function sweepItem(arm){
+  const obj=arm.holding;
+  if(!(obj instanceof Item)||!obj.rel||GM.task!==TASKS.tar3)return 0;
+  const from=obj.c.clone(),to=new V3(),q=new QT();
+  relPose(arm,obj.rel,to,q);
+  const axis=axisOf(q,AXZ),margin=new V3(Math.abs(axis.x),Math.abs(axis.y),Math.abs(axis.z))
+    .multiplyScalar(obj.len*.5).addScalar(obj.r);
+  let pen=0;
+  for(const wall of ENV.list){
+    if(wall.t!=='box')continue;
+    const h=wall.h.clone().add(margin),p=from.clone().sub(wall.c),v=to.clone().sub(from);
+    let enter=-Infinity,exit=Infinity,face=null;
+    for(const k of ['x','y','z']){
+      if(Math.abs(v[k])<1e-8){if(Math.abs(p[k])>=h[k])exit=-Infinity;continue;}
+      const a=(-h[k]-p[k])/v[k],b=(h[k]-p[k])/v[k];
+      if(Math.min(a,b)>enter){enter=Math.min(a,b);face=k;}
+      exit=Math.min(exit,Math.max(a,b));
+    }
+    if(face&&enter>=-1e-6&&enter<1&&enter<exit){
+      const change=-v[face]*(1-enter);
+      to[face]+=change;arm.tip[face]+=change;pen=Math.max(pen,Math.abs(change));
+    }
+  }
+  if(pen)arm.kin();
+  return pen;
+}
+
 const ENV = {
   list: [],
   // 先端（と顎の付け根）が硬い物にめり込まないよう押し戻す。戻した量（cm）を返す
@@ -1382,7 +1614,7 @@ const ENV = {
         let d = 0, nrm = null;
         if (c.t === 'plane') {
           const s = _p2.copy(pt).sub(c.p).dot(c.n) - 0.12;
-          if (s < 0 && s > -6 && (!c.ext || c.ext(pt))) { d = -s; nrm = c.n; }
+          if (s < 0 && (!c.ext || c.ext(pt))) { d = -s; nrm = c.n; }
         } else if (c.t === 'box') {
           const lp = _p2.copy(pt).sub(c.c).applyQuaternion(_pq.copy(c.q).invert());
           const m = [c.h.x + 0.12 - Math.abs(lp.x), c.h.y + 0.12 - Math.abs(lp.y), c.h.z + 0.12 - Math.abs(lp.z)];
@@ -1446,7 +1678,7 @@ class Needle {
     this.mesh = g; ES.add(g);
     // 自由端を持つ糸。最後の刺出点が固定されたら両端拘束に切り替える。
     this.thread = []; for (let i = 0; i < 16; i++) this.thread.push({ p: new V3(), o: new V3() });
-    
+
     this.threadBody=new Suture(0x4521ac,6.3,15);
     this.tline=this.threadBody.mesh;
 
@@ -1490,8 +1722,16 @@ function surfHit(sf, a, b, out) { // 線分abが面を横切る点
    課題（Sim Nowの必修課題を参考に構成。配置・寸法・基準値は独自）
    ============================================================ */
 const PORTS = { cam: new V3(0, 21, 24), 1: new V3(-12, 17, 20), 2: new V3(12, 17, 20), 3: new V3(21, 13, 8) };
-function built(o) { ES.add(o); GM.built.push(o); return o; }
-function track(o) { GM.objs.push(o); if (o.mesh) GM.built.push(o.mesh); if (o.tline && !o.threadBody) GM.built.push(o.tline); return o; }
+function built(o) {
+  ES.add(o); GM.built.push(o);
+  // 小規模な術野では、両眼で共有される境界球による描画の省略を行わない。
+  o.traverse(child=>{if(child.isMesh||child.isSprite)child.frustumCulled=false;});
+  return o;
+}
+function track(o) {
+  // 動きのある小物は共通視錐台の粗い除外を省き、左右眼ごとにGPUでクリップする。
+  if(o.mesh)o.mesh.traverse(x=>{if(x.isMesh)x.frustumCulled=false;});
+  GM.objs.push(o); if (o.mesh) GM.built.push(o.mesh); if (o.tline && !o.threadBody) GM.built.push(o.tline); return o; }
 function buildRoomBase() {
   const fl = built(mkMesh(new THREE.PlaneGeometry(400, 400), mat(0x16262c, { roughness: 1 }), false, true)); fl.rotation.x = -Math.PI / 2; fl.position.y = -9;
   ENV.list.push({ t: 'plane', p: new V3(0, -9, 0), n: new V3(0, 1, 0) });
@@ -1515,6 +1755,13 @@ function label(text, color = '#ffffff', size = 1.4) {
   return built(s);
 }
 // 目標の球（細い支柱つき）
+function markComplete(target){
+  const m=target.userData.ball||target;
+  m.material.color.setHex(0x418671);
+  m.material.emissive.setHex(0x143526);
+  m.material.emissiveIntensity=.32;
+  target.userData.hit=true;
+}
 function targetBall(p, r = 0.9, color = 0x3b82f6, stemTo = null) {
   const g = new THREE.Group();
   const b = mkMesh(new THREE.SphereGeometry(r, 24, 16), mat(color, { roughness: 0.3, emissive: color, emissiveIntensity: 0.15 })); g.add(b);
@@ -1690,7 +1937,7 @@ TASKS.clc = {
         const a = ARMS[id]; if (!a.engaged) continue;
         const d = a.tip.distanceTo(t.position);
         if (d < 1.15) {
-          if (id === t.userData.arm) { t.userData.hit = true; t.visible = false; this.ti++; AU.ok(); if (this.ti >= this.targets.length) { this.phase = 1; for (const r of this.rings) r.noGrab = false; } break; }
+          if (id === t.userData.arm) { markComplete(t); this.ti++; AU.ok(); if (this.ti >= this.targets.length) { this.phase = 1; for (const r of this.rings) r.noGrab = false; } break; }
           else if (!t.userData.wrong) { t.userData.wrong = true; GM.m.missed++; UI.say(`アーム${t.userData.arm}で触れます`, true); }
         } else t.userData.wrong = false;
       }
@@ -1738,7 +1985,7 @@ TASKS.camc = {
       if (this.hold > 0.6) { this.phase = 'touch'; AU.ok(); }
       GM.hint = !a || !a.front || a.off > 0.5 ? 'カメラ操作で目標を探す（矢印の方向）' : a.size < 0.07 ? '近づける（両手を手前へ引く）' : a.size > 0.15 ? '離れる（両手を奥へ押す）' : '照準の中央に合わせる';
     } else {
-      for (const id of [1, 2]) { const a = ARMS[id]; if (a.engaged && a.tip.distanceTo(t.position) < 1.15) { t.visible = false; this.ti++; this.phase = 'cam'; this.hold = 0; AU.ok(); if (this.targets[this.ti]) this.targets[this.ti].visible = true; break; } }
+      for (const id of [1, 2]) { const a = ARMS[id]; if (a.engaged && a.tip.distanceTo(t.position) < 1.15) { markComplete(t); this.ti++; this.phase = 'cam'; this.hold = 0; AU.ok(); if (this.targets[this.ti]) this.targets[this.ti].visible = true; break; } }
       GM.hint = '鉗子で目標に触れる';
     }
     GM.progress = `${this.ti} / ${this.targets.length}`;
@@ -1790,7 +2037,7 @@ TASKS.ss30 = {
   step(dt) {
     const t = this.targets[this.ti]; if (!t) return;
     t.material.emissiveIntensity = 0.35 + 0.25 * Math.sin(GM.clock * 6);
-    for (const id of [1, 2]) { const a = ARMS[id]; if (a.engaged && a.tip.distanceTo(t.position) < 1.0) { t.visible = false; this.ti++; AU.ok(); if (this.targets[this.ti]) this.targets[this.ti].visible = true; break; } }
+    for (const id of [1, 2]) { const a = ARMS[id]; if (a.engaged && a.tip.distanceTo(t.position) < 1.0) { markComplete(t); this.ti++; AU.ok(); if (this.targets[this.ti]) this.targets[this.ti].visible = true; break; } }
     const nt = this.targets[this.ti];
     GM.hint = nt ? (nt.userData.k === 'C' ? '天井の目標（30°上向きで見える）に触れる' : '床の目標（30°下向きで見える）に触れる') : '';
     GM.progress = `${this.ti} / 6　切替 ${CTRL.scopeSwaps}回`;
@@ -1931,7 +2178,7 @@ class Door {
   constructor(cx, name) {
     this.cx = cx; this.name = name; this.h = 0; this.W = 4.6; this.H = 4.0; this.zf = -0.3; this.holder = null; this.rel = null; this.holdJaw = 0.08; this.blocked = false;
     const g = new THREE.Group();
-    const m = mat(0x8fb7c6, { roughness: 0.4, transparent: true, opacity: 0.72 });
+    const m = mat(0x8fb7c6, { roughness: 0.4, transparent: true, opacity: 0.42, depthWrite:false });
     this.panel = mkMesh(new THREE.BoxGeometry(this.W, this.H, 0.22), m); g.add(this.panel);
     this.knobM = mkMesh(new THREE.SphereGeometry(0.42, 16, 12), mat(COL.yellow, { roughness: 0.35, emissive: COL.yellow, emissiveIntensity: 0.15 })); g.add(this.knobM);
     built(g); this.g = g;
@@ -1956,8 +2203,9 @@ TASKS.tar3 = {
     buildRoomBase(); board(36, 22, 0, 0, -2);
     for (const cx of [-6.5, 6.5]) {
       const wm = mat(0x5b7380, { roughness: 0.6 });
+      const lid=mat(0x92c6da,{transparent:true,opacity:.21,depthWrite:false,roughness:.38});
       for (const [x, y, z, w, h, d] of [[cx - 2.35, 2.075, -2.6, 0.3, 4.15, 4.5], [cx + 2.35, 2.075, -2.6, 0.3, 4.15, 4.5], [cx, 2.075, -4.85, 5, 4.15, 0.3], [cx, 4.3, -2.6, 5, 0.3, 4.8]]) {
-        const b = built(mkMesh(new THREE.BoxGeometry(w, h, d), wm)); b.position.set(x, y, z);
+        const b = built(mkMesh(new THREE.BoxGeometry(w, h, d), y>4?lid:wm)); b.position.set(x, y, z);
         ENV.list.push({ t: 'box', c: b.position.clone(), q: new QT(), h: new V3(w / 2, h / 2, d / 2) });
       }
       const flo = built(mkMesh(new THREE.BoxGeometry(4.4, 0.06, 4.4), mat(cx < 0 ? 0x2f6f9a : 0x3f8a5a, { roughness: 0.7 }))); flo.position.set(cx, 0.03, -2.6);
@@ -2485,13 +2733,17 @@ TASKS.hernia={
     if(!raised||!r.engaged||r.closed!==cutting||p.distanceTo(goal)>.66||contact)return;
     if(!S.assist&&cutting&&!freshCut)return;
     if(cutting){piece.material.color.setHex(0xf6c675);piece.scale.z=.68;piece.position.z=-1.84;}
-    else piece.visible=false;
+    else {
+      // 剝離した部分を消去せず、自由縁を折り返して術野に残す。
+      piece.rotation.x=-1.08;piece.position.y=1.22;piece.position.z=-2.72;
+      piece.material.color.setHex(0xcc8272);
+    }
     AU.tick();
     if(++this.index===9){
       this.index=0;this.phase++;AU.ok();this.marker.visible=false;
       if(this.phase===3){
         this.lift=false;tab.y=.65;
-        for(const o of this.pieces){o.visible=true;o.material.color.setHex(0xe69887);o.scale.z=1;o.position.z=-2.2;}
+        for(const o of this.pieces){o.visible=true;o.rotation.x=0;o.position.y=.86;o.material.color.setHex(0xe69887);o.scale.z=1;o.position.z=-2.2;}
       }
     }
   },
@@ -2569,8 +2821,19 @@ const GAME = {
       if (!T.keepQ) { const qh = new QT().setFromEuler(new THREE.Euler(-30 * DEG, (side === 'L' ? -12 : 12) * DEG, 0, 'YXZ')); a.q.copy(SCOPE.q).multiply(qh).multiply(Q_OFF); }
       a.kin(); a.qCmd.copy(a.q); a.prevTip.copy(a.tip);
     }
+    this.home={dir:SCOPE.dir.clone(),ins:SCOPE.ins,angle:SCOPE.angle,roll:SCOPE.roll};
     SCOPE.path = 0;
     UI.show(null); this.state = 'count'; this.countT = 3.0; UI.say('グリップを離し、両手を楽な位置に置いてください');
+  },
+  homeView(){
+    if(!this.home||!GM.task)return;
+    SCOPE.dir.copy(this.home.dir); SCOPE.ins=this.home.ins;
+    SCOPE.roll=this.home.roll;SCOPE.angle=SCOPE.angleTarget=this.home.angle;
+    SCOPE.update(0);this.focus=SCOPE.focusD;
+    CTRL.camStart=null;CTRL.camMode=false;
+    for(const id of GM.task.arms){ARMS[id].engaged=false;ARMS[id].energy=null;}
+    if(INPUT.mode==='xr')VR.recentered=false;
+    UI.say('視野を初期位置に戻しました');
   },
   pauseToggle() { if (this.state === 'play') { this.state = 'pause'; UI.show('pause'); } else if (this.state === 'pause') this.resume(); },
   resume() { this.state = 'play'; UI.show(null); for (const id of [1, 2, 3]) ARMS[id].engaged = false; },
@@ -2639,12 +2902,22 @@ const GAME = {
       a.kin();
     }
     GRAB.update(T.onGrab ? T.onGrab.bind(T) : null, T.onRelease ? T.onRelease.bind(T) : null);
+    for(const id of T.arms){
+      const a=ARMS[id];
+      if(!a.engaged)continue;
+      // 扉の取っ手はDoor自身が処理。接触中のエネルギー判定も補正後の位置で行う。
+      const pen=Math.max(sweepItem(a),ENV.push(a));
+      a.extraPen=Math.max(a.extraPen||0,pen);
+      a.kin();
+    }
     T.step(dt);
     // 硬い物へのめり込みを戻す（戻した量が大きい＝過度な力）
     for (const id of T.arms) {
       const a = ARMS[id]; if (!a.active) continue;
-      const pen = ENV.push(a) + (a.extraPen || 0); a.extraPen = 0;
+      let pen=Math.max(ENV.push(a),a.extraPen||0);
+      a.extraPen=0;
       a.kin();
+      pen=Math.max(pen,seatHeld(a));
       const fOn = pen > 0.5 && a.engaged; a.forceOn = fOn;
       if (fOn) m.force += dt;
       if (fOn && !this.forceOn[id]) { AU.bump(); buzz(a.side, 0.5, 60); }
@@ -2687,7 +2960,7 @@ const GAME = {
     renderer.shadowMap.needsUpdate = true;
     if (xr) {
       if (S.immersive) {
-        if (!UI.open && GM.task) renderField();
+        if (GM.task && (!UI.open || this.state==='pause')) renderField();
         else {
           VR.screen.visible = false; VR.menu.visible = UI.open;
           renderer.render(VS, roomEye);
