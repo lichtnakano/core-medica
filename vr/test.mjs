@@ -51,18 +51,38 @@ t.finishPass({E:new V3(),X:new V3()});assert.equal(t.si,0);
 for (const s of t.st){t.finishPass({E:s.a,X:s.b});t.sync()}
 assert(t.done());
 GAME.start('knot');t=GM.task;
-for(const [i,it] of t.ends.entries()){
- it.holder=ARMS[i+1];it.holder.engaged=true;it.rel={p:new V3(),q:new QT()};
-}
-for(const n of [2,-1]){
- ARMS[2].tip.set(0,2,0);
- for(let i=0;i<=Math.abs(n)*60;i++){
- t.sync(.016);const a=Math.PI+Math.sign(n)*i*Math.PI/30;
- ARMS[1].tip.set(2*Math.cos(a),2,2*Math.sin(a));t.step(.016);
+{
+ const [a,b]=t.ends,l=ARMS[1],r=ARMS[2];
+ a.holder=l;l.engaged=r.engaged=true;
+ a.rel=b.rel={p:new V3(),q:new QT()};
+ r.tip.set(0,2.5,1);r.dir.set(-1,0,0);r.q.setFromAxisAngle(AXY,-Math.PI/2);
+ const center=r.midline(.54,new V3());
+ for(const n of [2,-1]){
+   b.holder=null;r.tip.set(0,2.5,1);
+   l.tip.copy(center).addScaledVector(AXY,1.6);
+   // 右手だけのロールや逆向きの第2投を数えない
+   for(let i=0;i<=72;i++){
+     r.q.setFromAxisAngle(AXY,-Math.PI/2).multiply(new QT().setFromAxisAngle(AXZ,i/72*2*Math.PI));
+     t.step(1/72);
+   }
+   assert(t.angle<.001);
+   if(n<0)for(let i=0;i<=60;i++){
+     const phase=i*Math.PI/30;
+     l.tip.copy(center).addScaledVector(AXY,1.6*Math.cos(phase)).addScaledVector(AXZ,1.6*Math.sin(phase));
+     t.step(1/72);assert(!t.pull);
+   }
+   for(let i=0;i<=Math.abs(n)*60;i++){
+     const phase=Math.sign(n)*i*Math.PI/30;
+     l.tip.copy(center).addScaledVector(AXY,1.6*Math.cos(phase)).addScaledVector(AXZ,1.6*Math.sin(phase));
+     t.step(1/72);t.sync(1/72);
+   }
+   assert(t.pull && a.cord.pins.size>=16);
+   assert(!t.catchEnd);l.tip.set(-4,2,1);t.step(.016);assert(t.pull);
+   b.holder=r;r.tip.set(1,2,1);t.step(.016);assert(t.catchEnd);
+   r.tip.set(3,2,1);t.step(.016);
  }
- assert(t.pull);ARMS[1].tip.x=-7;t.step(.016);
+ assert(t.done());
 }
-assert(t.done());
 GAME.start('hernia');t=GM.task;
 ARMS[1].engaged=ARMS[2].engaged=true;
 for(const [,p] of t.landmarks){ARMS[2].tip.copy(p);for(let i=0;i<16;i++)t.step(.016)}
@@ -84,7 +104,7 @@ for(const hz of [36,72,90,120]){
  assert(left.cord.p.slice(1,-1).every(p=>p.y>=.046));
  assert(left.cord.mesh.geometry.attributes.position.array.every(Number.isFinite));
 }
-left.c.y=9; GAME.state='play'; t.sync(1/72);assert(t.tightTime>0);
+left.c.y=16; GAME.state='play'; t.sync(1/72);assert(t.tightTime>0);
 const a=ARMS[1];
 a.tip.set(0,3,0);a.q.identity();a.dir.set(0,0,1);
 const ball={graspDist:p=>p.distanceTo(new V3(0,3,-.5))};
@@ -178,11 +198,12 @@ block.c.set(-6.5,1,-2);block.q.identity();
 probe.tip.set(-6.5,1,2);probe.q.identity();probe.holding=block;block.holder=probe;
 block.rel={p:new V3(),q:new QT()};
 assert(sweepItem(probe)>0);assert(probe.tip.z<-.3);
-GAME.start('camc');GM.task.phase='touch';const reached=GM.task.targets[0];
+switchScene('camc',true);GAME.start('camc');GM.task.phase='touch';const reached=GM.task.targets[0];
 SCOPE.set(new V3(0,22,24),reached.position,16,{cone:75,maxIns:34});
 probe.tip.copy(reached.position);probe.engaged=true;GM.task.step(.016);
 assert(reached.visible&&reached.userData.hit&&GM.task.ti===1&&GM.task.targets[1].visible);
 SCOPE.ins=SCOPE.maxIns;SCOPE.update(.016);assert(SCOPE.tip.y>=.699);
+switchScene('camc',false);
 console.log('Floor, handoff, wall, completed targets and camera passed');
 INPUT.mode='emu'; S.assist=true;
 for(const id of TASK_ORDER){
@@ -271,7 +292,7 @@ for(const id of ['andv','atw','bdnd','rail']){
   drive(id,72,true);
   for(const hz of [36,72,90])drive(id,hz);
 }
-console.log('81 complete simulated needle arcs plus 4 reversed arcs passed');
+console.log('99 complete simulated needle arcs plus 4 reversed arcs passed');
 
 // 左右の手の順序、受け取りの撤回、同時解放、練習時の自動受け渡し。
 for(const from of [1,2])for(const mode of ['release','cancel','both','practice']){
@@ -338,7 +359,9 @@ assert(strand.p[0].equals(new V3(-.1,.2,0)));
 assert(strand.p[6].y>.22 && strand.p[1].y<.2);
 const pin0=new V3(0,.3,0),pin1=new V3(1,.3,0);
 strand.update(.02,pin0,pin1,()=>0,[[17,new V3(0,5,0)]]);
-assert(Math.abs(strand.strain-((4.7+Math.hypot(4.7,1))/strand.length-1))<1e-6);
+assert.equal(strand.strain,0);
+strand.update(.02,pin0,pin1,()=>0,[[17,new V3(0,7,0)]]);
+assert(Math.abs(strand.strain-((6.7+Math.hypot(6.7,1))/strand.length-1))<1e-6);
 GAME.start('rail');t=GM.task;
 const tipVertex=new V3().fromBufferAttribute(t.N.mesh.children[0].geometry.attributes.position,0);
 assert(tipVertex.distanceTo(new V3(t.N.R,0,0))<1e-6);
@@ -396,9 +419,9 @@ function bimanualPass(hz){
 for(const hz of [36,72,90])bimanualPass(hz);
 console.log('Full game step: bilateral jaw contact, needle transfer and first stitch at 36 / 72 / 90 Hz passed');
 
-const cached=JSON.stringify(DB);
 for(const hz of [36,72,90]){
  S.assist=hz===72;
+ const cached=JSON.stringify(DB);
  GAME.start('rail',true);
  HAND.R.hi=false;HAND.L.sp=false;
  let both=false;
@@ -414,5 +437,118 @@ for(const hz of [36,72,90]){
  assert.equal(JSON.stringify(DB),cached);
 }
 console.log('In-game demonstration passed at 36, 72 and 90 Hz, scores unchanged');
+// 写真を基にした練習台と既存の練習台で、説明・判定・成績を混在させない。
+for(const [id,opt] of Object.entries(alternatives)){
+ const key=scoreKey(id,true);
+ for(const flag of [true,false]){
+   switchScene(id,flag);UI.drawMenu();
+   assert.equal(TASKS[id],flag?opt.old:opt.photo);
+   assert.equal(scoreKey(id,true)===key,!flag);
+   GAME.start(id);GAME.countT=0;
+   for(let i=0;i<4;i++)GAME.tick(1/72,1/72,false);
+   UI.drawHud();GAME.render(true);
+   ES.traverseVisible(o=>{
+     if(!o.isMesh)return;
+     assert(o.matrixWorld.elements.every(Number.isFinite),id);
+     assert(o.geometry.attributes.position.array.every(Number.isFinite),id);
+   });
+ }
+}
+console.log('5 alternative workstations and independent score keys passed');
+GAME.start('rail');t=GM.task;
+assert.equal(t.st.length,7);assert.equal(t.marks.length,12);
+for(let i=0;i<5;i++){
+ const s=t.st[i],next=t.st[i+1];
+ assert.equal(s.b.z,next.a.z);
+ t.finishPass({E:s.a,X:s.b});t.lightMarks();
+ assert.equal(t.si,i+1);
+}
+const anchor=t.st[5];assert.equal(anchor.ma,t.st[6].ma);
+t.finishPass({E:anchor.a,X:anchor.b});assert(!t.done());
+t.finishPass({E:anchor.b,X:anchor.a});assert(!t.done());
+t.finishPass({E:anchor.a,X:anchor.b});assert(t.done());
+assert.equal(t.stitches.length,6);
+for(const st of t.stitches){
+ const {uv,position}=st.mesh.geometry.attributes;
+ assert.equal(uv.count,position.count);assert(uv.array.every(Number.isFinite));
+ assert(Math.abs(uv.getX(6)-uv.getX(0)-1)<1e-6);
+ assert(st.mesh.visible&&!st.mesh.frustumCulled);
+}
+GAME.start('rail');t=GM.task;
+t.N.c.set(2,5,4.83);t.N.q.setFromAxisAngle(AXZ,1.27);t.N.state='free';
+for(let i=0;i<60;i++)t.step(1/72);
+assert.equal(t.N.state,'rest');
+for(let i=0;i<=24;i++){
+ const p=t.N.pt(i*Math.PI/24,new V3());
+ assert(p.y>=t.floorY(p)+.079);
+}
+console.log('Alternating stitches, twice through last pair, braided mesh, free needle on pad edge passed');
+GAME.start('camc');t=GM.task;
+t.remaining=.01;t.step(.02);assert.equal(t.results[0],false);assert.equal(GM.m.missed,1);
+for(let i=1;i<10;i++){
+ const target=t.targets[i];
+ assert.equal(t.ti,i);assert(target.visible);
+ SCOPE.set(new V3(0,14,26),target.position,13.1,{cone:76,maxIns:39});
+ t.step(.35);assert.equal(t.ti,i);
+ if(i===1){
+   SCOPE.ins-=10;SCOPE.update(.01);t.step(.1);assert.equal(t.hold,0);
+   SCOPE.ins+=10;SCOPE.update(.01);t.step(.35);
+ }
+ t.step(.26);assert(!target.visible&&target.userData.hit);
+}
+assert(t.done());assert.equal(t.results.filter(Boolean).length,9);
+GAME.start('clc');t=GM.task;
+for(const target of t.targets){
+ const a=ARMS[target.userData.arm];
+ for(const id of [1,2])ARMS[id].engaged=false;
+ a.place(target.position.clone().addScaledVector(AXY,2.525),basisQ(new V3(0,-1,0),AXX));
+ a.engaged=true;a.jaw=0;ENV.push(a);t.step(.016);
+ assert(target.userData.hit && target.visible && !target.userData.arrows.visible);
+}
+assert(t.done());
+GAME.start('emc');t=GM.task;
+for(const s of t.shells){
+ SCOPE.set(PORTS.cam,s.c,8);SCOPE.ins=SCOPE.maxIns;SCOPE.update(.016);
+ assert(SCOPE.tip.distanceTo(s.c)>3.29);
+}
+GAME.start('rr4');t=GM.task;
+assert.equal(t.rings.length,1);
+const ring=t.rings[0],wire=t.w,diag={corr:new V3()};
+assert(!t.done());
+for(let i=1;i<=450;i++){
+ const s=.3+(wire.len-.6)*i/450;
+ ringOnWire(ring,wire.at(s,new V3()),basisQ(wire.tanAt(s,new V3()),AXZ),diag);
+ assert(!diag.off&&ring.c.toArray().every(Number.isFinite));
+ assert(Math.abs(s-ring.s)<.01);
+}
+assert(t.done());
+GAME.start('rtt');t=GM.task;
+for(const [i,ring] of t.rings.entries()){
+ const w=t.posts[i],end=w.at(w.len,new V3());
+ ring.wire=null;t.onOff(ring,ARMS[1]);t.onGrab(ring,ARMS[2]);
+ ring.c.copy(end);basisQ(w.tanAt(w.len,new V3()),AXZ,ring.q);
+ assert.equal(tryThread(ring,t.posts),w);
+ for(let j=0;j<70;j++)t.step(1/72);
+ assert(ring.placed&&ring.transferred&&ring.mesh.visible);
+}
+assert(t.done()&&!t.failTr);
+console.log('Focus acquisition, timeout, 8 domes, camera stop, entire wire path and 3 post transfers passed');
+for(const hz of [36,72,90]){
+ S.assist=hz===72;
+ const cached=JSON.stringify(DB);
+ GAME.start('knot',true);HAND.R.hi=false;HAND.L.sp=false;t=GM.task;
+ let wrapped=false,caught=false;
+ for(let i=0;i<hz*14.5;i++){
+   GAME.tick(1/hz,1/hz,false);
+   if(t.pull && !t.ends[1].holder)wrapped=true;
+   if(t.catchEnd){assert(wrapped);caught=true;}
+ }
+ assert(caught && t.round===1 && GM.m.drops===0 && GM.m.coll===0);
+ assert.equal(t.tightTime,0);
+ for(let i=0;i<hz*.6;i++)GAME.tick(1/hz,1/hz,false);
+ assert(!GAME.demo && !GM.task && UI.page==='intro' && UI.data.id==='knot');
+ assert.equal(JSON.stringify(DB),cached);
+}
+console.log('First knot throw from controller commands at 36 / 72 / 90 Hz, no drops or score changes');
 `;
 new Function("THREE","assert",setup+code+checks)(THREE,assert);
