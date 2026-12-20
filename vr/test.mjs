@@ -13,7 +13,7 @@ const fake=new Proxy(noop,{get:(o,k)=>k==='width'?50:fake,apply:()=>fake});
 const element=()=>({style:{},getContext:()=>fake,addEventListener:noop});
 globalThis.document={createElement:element,getElementById:element};
 globalThis.window={addEventListener:noop,innerWidth:1200,innerHeight:900};
-const renderer={xr:{setReferenceSpaceType:noop,addEventListener:noop,getReferenceSpace:()=>({}),getSession:()=>session},shadowMap:{},setPixelRatio:noop,setSize:noop,setAnimationLoop:noop,render:(scene,camera)=>{scene.updateMatrixWorld();assert(camera===eye);assert(scene===ES);assert(overlay.visible)}};
+const renderer={xr:{setReferenceSpaceType:noop,addEventListener:noop,getReferenceSpace:()=>({}),getSession:()=>session},shadowMap:{},setPixelRatio:noop,setSize:noop,setAnimationLoop:noop,render:(scene,camera)=>{scene.updateMatrixWorld();assert(camera===eye);assert(scene===ES);assert(UI.open?VR.pause.visible&&VR.pause.children[0].visible:overlay.visible)}};
 `;
 const checks=String.raw`
 S.sound=false;
@@ -111,5 +111,101 @@ GAME.state='play';HAND.L.present=HAND.R.present=false;
 for(let i=0;i<36;i++)GAME.tick(1/72,1/72,true);
 assert.equal(GAME.state,'pause');
 console.log('Suture / jaws / energy / traction / precision / tracking passed');
+// 両手の追跡喪失で一時停止した場面。メニューを表示しても術野は描画する。
+GAME.render(true);
+assert(!VR.pause.visible);
+assert(VR.pause.children[0].matrixWorld.elements.every(Number.isFinite));
+GAME.resume();
+const spec={CAD:[20,30],LND:[10,30],MAR:[20,45],MCS:[13,29],TUG:[32,60]};
+const checkArm=ARMS[1];
+for(const [type,[mm,deg]] of Object.entries(spec)){
+  checkArm.setType(type);
+  assert.equal(checkArm.T.jaw*10,mm);
+  assert(Math.abs(2*checkArm.T.open/DEG-deg)<1e-6);
+  checkArm.port.set(0,0,-17);
+  for(let i=0;i<90;i++){
+    const f=i/89;
+    checkArm.place(new V3(Math.sin(i*.27),1,0),new QT().setFromEuler(new THREE.Euler(f*2-.8,.65*Math.sin(i*.14),f*6.28)));
+    checkArm.jaw=f;
+    checkArm.render();checkArm.group.updateMatrixWorld(true);
+    const root=checkArm.headPos(new V3());
+    assert(checkArm.bridge.localToWorld(new V3(0,0,LINK)).distanceTo(root)<1e-6);
+    assert(checkArm.socket.localToWorld(new V3()).distanceTo(checkArm.wristPos(new V3()))<1e-6);
+    assert(checkArm.midline(1,new V3()).distanceTo(checkArm.tip)<1e-6);
+    assert(Math.abs(checkArm.jA.rotation.x-checkArm.jB.rotation.x+f*deg*DEG)<1e-6);
+    for(const part of [checkArm.socket,checkArm.bridge,checkArm.head]){
+      assert(Math.abs(part.matrixWorld.determinant()-1)<1e-6);
+      part.traverse(o=>{
+        assert(o.matrixWorld.elements.every(Number.isFinite));
+        if(o.isMesh)assert.equal(o.frustumCulled,false);
+      });
+    }
+    if(i===0)checkArm.group.traverse(o=>{
+      if(!o.isMesh)return;
+      const g=o.geometry;
+      assert(g.attributes.position.array.every(Number.isFinite));
+      if(g.index)assert(g.index.array.every(j=>j<g.attributes.position.count));
+    });
+  }
+}
+console.log('5 model dimensions, 450 wrist poses and mesh indices passed');
+GAME.start('knot');GAME.state='play';
+const probe=ARMS[1],obj=GM.task.ends[0];
+probe.q.identity();probe.qCmd.identity();probe.tip.set(-2,.3,1.4);
+probe.engaged=probe.active=probe.closed=true;probe.jaw=0;
+probe.holding=obj;obj.holder=probe;obj.rel=attachRel(probe,obj.c,obj.q);
+for(const y of [-2,-7,-12,1,3,-7]){
+  probe.cmd.set(-2,y,1.4);GAME.step(.016);obj.sync();
+  assert(obj.c.y>=obj.r, 'held object fell through board');
+  assert(probe.tip.y>=.1199);
+  assert(obj.mesh.position.equals(obj.c)&&obj.mesh.visible);
+  const predicted=new V3();relPose(probe,obj.rel,predicted,null);
+  assert(predicted.distanceTo(obj.c)<.00001);
+}
+const other=ARMS[2];
+other.engaged=other.closed=true;other._wasClosed=false;
+other.q.identity();other.tip.copy(obj.c);other.tip.z+=.5;
+GRAB.update();
+assert(obj.holder===other && !probe.holding && obj.mesh.visible);
+GAME.start('tar3');
+const block=GM.task.items[0];
+block.c.set(-6.5,1,-2);block.q.identity();
+probe.tip.set(-6.5,1,2);probe.q.identity();probe.holding=block;block.holder=probe;
+block.rel={p:new V3(),q:new QT()};
+assert(sweepItem(probe)>0);assert(probe.tip.z<-.3);
+GAME.start('camc');GM.task.phase='touch';const reached=GM.task.targets[0];
+probe.tip.copy(reached.position);probe.engaged=true;GM.task.step(.016);
+assert(reached.visible&&reached.userData.hit&&GM.task.ti===1&&GM.task.targets[1].visible);
+SCOPE.ins=SCOPE.maxIns;SCOPE.update(.016);assert(SCOPE.tip.y>=.699);
+console.log('Floor, handoff, wall, completed targets and camera passed');
+INPUT.mode='emu'; S.assist=true;
+for(const id of TASK_ORDER){
+ GAME.start(id);GAME.countT=0;
+ for(let frame=0;frame<100;frame++){
+   for(const [side,sign] of [['L',-1],['R',1]]){
+     HAND[side].pos.set(sign*(.16+.11*Math.sin(frame*.13)),-.3+.16*Math.cos(frame*.1),-.36+.06*Math.sin(frame*.25));
+   }
+   GAME.tick(1/72,1/72,false);
+   for(const o of GM.objs){
+     if(o.sync)o.sync();
+     if(o.mesh){
+       assert(o.mesh.parent===ES && o.mesh.visible);
+       assert(o.mesh.position.toArray().every(Number.isFinite));
+       assert(o.mesh.quaternion.toArray().every(Number.isFinite));
+     }
+   }
+   for(const k of GM.task.arms)assert(ARMS[k].group.visible&&ARMS[k].tip.toArray().every(Number.isFinite));
+ }
+}
+console.log('14 tasks / 1400 simulated frames passed');
+GAME.start('knot'); GAME.state='play';
+const beforeView=SCOPE.tip.clone(),beforeObj=GM.task.ends[0].c.clone();
+SCOPE.ins+=2;SCOPE.roll=.2;SCOPE.update(0);
+INPUT.mode='xr';HAND.R.sp=true;HAND.L.sp=false;
+for(let i=0;i<53;i++)CTRL.update(1/72,true);
+assert(SCOPE.tip.distanceTo(beforeView)<1e-6);
+assert(GM.task.ends[0].c.equals(beforeObj));
+assert.equal(GAME.state,'play');
+console.log('View reset retained task and object positions');
 `;
 new Function("THREE","assert",setup+code+checks)(THREE,assert);
