@@ -166,6 +166,11 @@ const other=ARMS[2];
 other.engaged=other.closed=true;other._wasClosed=false;
 other.q.identity();other.tip.copy(obj.c);other.tip.z+=.5;
 GRAB.update();
+assert(!S.assist && obj.holder===probe && obj.partner===other && other.support===obj);
+const gripPosition=obj.c.clone();
+other.tip.y+=2;probe.tip.x-=3;GRAB.update();
+probe.closed=false;GRAB.update();
+assert(obj.c.distanceTo(gripPosition)<1e-6 && !obj.partner && !other.support);
 assert(obj.holder===other && !probe.holding && obj.mesh.visible);
 GAME.start('tar3');
 const block=GM.task.items[0];
@@ -174,6 +179,7 @@ probe.tip.set(-6.5,1,2);probe.q.identity();probe.holding=block;block.holder=prob
 block.rel={p:new V3(),q:new QT()};
 assert(sweepItem(probe)>0);assert(probe.tip.z<-.3);
 GAME.start('camc');GM.task.phase='touch';const reached=GM.task.targets[0];
+SCOPE.set(new V3(0,22,24),reached.position,16,{cone:75,maxIns:34});
 probe.tip.copy(reached.position);probe.engaged=true;GM.task.step(.016);
 assert(reached.visible&&reached.userData.hit&&GM.task.ti===1&&GM.task.targets[1].visible);
 SCOPE.ins=SCOPE.maxIns;SCOPE.update(.016);assert(SCOPE.tip.y>=.699);
@@ -220,5 +226,193 @@ assert(!GAME.graphicsLost);
 assert.equal(GAME.state,'pause');
 assert(GM.task.ends[0].c.equals(beforeObj));
 console.log('Simulated WebGL interruption preserved the paused task');
+// 円の半径と課題の2点だけから目標運動を独立に組み立てる。finishPassは直接呼ばない。
+function drive(id,hz,reverse=false){
+  GAME.start(id);GAME.state='play';S.assist=false;
+  const t=GM.task,N=t.N,a=ARMS[1],n=t.sf.n;
+  a.engaged=a.closed=true;a.holding=N;N.holder=a;N.graspAngle=2.52;
+  for(const s of t.st){
+    const d=s.b.clone().sub(s.a).normalize(),l=s.a.distanceTo(s.b)/2,h=Math.sqrt(N.R*N.R-l*l);
+    const c=s.a.clone().lerp(s.b,.5).addScaledVector(n,h);
+    const x=d.clone().multiplyScalar(-l/N.R).addScaledVector(n,-h/N.R);
+    const y=d.clone().multiplyScalar(-h/N.R).addScaledVector(n,l/N.R);
+    const axis=x.clone().cross(y).normalize();
+    const q=new QT().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x,y,axis));
+    const advance=(ang)=>new QT().setFromAxisAngle(axis,-ang).multiply(q);
+    const exit=2*Math.asin(l/N.R);
+    N.graspAngle=2.52;N.c.copy(c);N.q.copy(advance(-.042));N.snapshot();N.state='held';
+    const grip=N.pt(N.graspAngle,new V3()).sub(c).applyQuaternion(N.q.clone().invert());
+    N.rel={p:grip.clone().negate(),q:new QT()};
+    function move(ang){
+      a.q.copy(advance(ang));a.tip.copy(grip).applyQuaternion(a.q).add(c);
+      t.step(1/hz);
+    }
+    const step=2.7/hz;
+    for(let angle=0;angle<exit+.25;angle+=step)move(angle);
+    assert(N.tis?.X && N.tis.E.distanceTo(s.a)<.002 && N.tis.X.distanceTo(s.b)<.002,id+' crossing');
+    assert(!t.done());
+    if(reverse){
+      for(let angle=exit+.2;angle>-.1;angle-=step)move(angle);
+      assert(!N.tis && !t.si && !t.errs.length);
+      return;
+    }
+    for(let angle=exit+.25;angle<2.7;angle+=step)move(angle);
+    assert(N.tis.blocked && N.tis.angle<N.graspAngle && !t.done());
+    // 円弧の検査では把持点だけを露出部へ移す。実際の両手間の受け渡しは下の試験で確認。
+    N.graspAngle=.28;grip.set(N.R*Math.cos(.28),N.R*Math.sin(.28),0);
+    N.rel.p.copy(grip).negate();
+    for(let angle=N.tis.angle;angle<Math.PI+exit+.11;angle+=step)move(angle);
+    assert.equal(t.si,t.st.indexOf(s)+1,id);
+    assert(!N.tis);
+  }
+  assert(t.done() && !t.tears && Math.max(...t.errs)<.002);
+}
+for(const id of ['andv','atw','bdnd','rail']){
+  drive(id,72,true);
+  for(const hz of [36,72,90])drive(id,hz);
+}
+console.log('81 complete simulated needle arcs plus 4 reversed arcs passed');
+
+// 左右の手の順序、受け取りの撤回、同時解放、練習時の自動受け渡し。
+for(const from of [1,2])for(const mode of ['release','cancel','both','practice']){
+  GAME.start('knot');GAME.state='play';S.assist=mode==='practice';
+  const src=ARMS[from],dst=ARMS[3-from],it=GM.task.ends[0];
+  it.c.y=3;
+  for(const arm of [src,dst]){
+    arm.q.identity();arm.engaged=true;arm.jaw=0;arm.tip.copy(it.c);arm.tip.z+=.36;
+  }
+  src.closed=true;GRAB.update();assert(it.holder===src);
+  dst.closed=true;GRAB.update();assert.equal(GM.m.drops,0);
+  if(S.assist){assert(it.holder===dst && !src.holding);continue;}
+  assert(it.holder===src && it.partner===dst);
+  src.closed=mode==='cancel';dst.closed=mode==='release';
+  GRAB.update(null,GM.task.onRelease.bind(GM.task));
+  assert(!it.partner && !dst.support);
+  assert(it.holder===(mode==='both'?null:mode==='cancel'?src:dst));
+  assert.equal(GM.m.drops,mode==='both'?1:0);
+}
+S.assist=false;
+GAME.start('ss30');GAME.state='play';t=GM.task;
+for(const target of t.targets){
+  const idx=t.ti;const angle=target.userData.k==='F'?-30:30;
+  probe.engaged=true;probe.q.identity();probe.jaw=0;
+  probe.tip.copy(target.position);probe.tip.y+=angle<0?.1:-.1;
+  SCOPE.angle=SCOPE.angleTarget=-angle;SCOPE.update(0);t.step(.016);assert.equal(t.ti,idx);
+  SCOPE.angle=SCOPE.angleTarget=angle;SCOPE.update(0);t.step(.016);assert.equal(t.ti,idx+1);
+}
+assert(t.done());
+GAME.start('emc');t=GM.task;
+for(const s of t.shells){
+  assert(Math.abs(s.sh.geometry.parameters.thetaStart-s.holeR)<1e-6);
+  assert(axisOf(s.sh.quaternion,AXY).distanceTo(s.dir)<1e-6);
+  probe.prevTip.copy(s.c).addScaledVector(s.dir,-4);probe.tip.copy(s.c);
+  assert(checkShell(probe)>1 && probe.tip.distanceTo(s.c)>2.6);
+  probe.prevTip.copy(s.c).addScaledVector(s.dir,4);probe.tip.copy(s.c);
+  assert.equal(checkShell(probe),0);
+}
+GAME.start('andv');t=GM.task;
+const pad=t.pad,base=t.st[0].a,idx=pad.index(base);
+for(const a of [ARMS[1],ARMS[2]])a.extraPen=0;
+probe.jaw=0;probe.tip.copy(base);probe.q.identity();probe.extraPen=.45;
+for(let i=0;i<10;i++)pad.update(t,.016);
+assert(pad.depth[idx]>.04);
+probe.extraPen=0;
+for(let i=0;i<50;i++)pad.update(t,.016);
+assert.equal(pad.depth[idx],0);
+assert(pad.mesh.geometry.attributes.normal.array.every(Number.isFinite));
+SCOPE.dir.set(0,0,-1);SCOPE.port.set(0,6.5,10);SCOPE.ins=24;SCOPE.update(.02);
+assert(surfSigned(t.sf,SCOPE.tip)>.46);
+GAME.start('ep2');t=GM.task;t.list[0].k='L';
+probe.energy='coag';probe.closed=false;probe.jaw=1;probe.q.identity();
+probe.tip.copy(t.list[0].p);probe.tip.y=.9;t.step(.02);assert.equal(t.prog,0);
+probe.jaw=0;probe.closed=true;probe.tip.y=.14;
+for(let i=0;i<74;i++)t.step(1/72);
+assert.equal(t.ti,1);
+GAME.start('knot');t=GM.task;
+const strand=t.ends[0].cord;
+strand.p[0].set(-.1,.2,0);strand.p[1].set(.1,.2,0);
+strand.p[6].set(0,.21,-.1);strand.p[7].set(0,.21,.1);
+const pinned=new Map([[0,strand.p[0]]]);
+strand.separate(0,strand.p,6,.086,pinned,pinned);
+assert(strand.p[0].equals(new V3(-.1,.2,0)));
+assert(strand.p[6].y>.22 && strand.p[1].y<.2);
+const pin0=new V3(0,.3,0),pin1=new V3(1,.3,0);
+strand.update(.02,pin0,pin1,()=>0,[[17,new V3(0,5,0)]]);
+assert(Math.abs(strand.strain-((4.7+Math.hypot(4.7,1))/strand.length-1))<1e-6);
+GAME.start('rail');t=GM.task;
+const tipVertex=new V3().fromBufferAttribute(t.N.mesh.children[0].geometry.attributes.position,0);
+assert(tipVertex.distanceTo(new V3(t.N.R,0,0))<1e-6);
+for(const hz of [36,72,90]){
+ t.N.resetThread();
+ for(let k=0;k<hz;k++)t.N.stepThread(1/hz,p=>t.floorY(p));
+ assert(t.N.threadBody.p[0].distanceTo(t.N.pt(Math.PI,new V3()))<1e-7);
+ assert(t.N.threadBody.p.slice(1).every(p=>p.y>=t.floorY(p)+.046));
+}
+GAME.start('camc');GAME.state='play';INPUT.mode='xr';GAME.recenter(frame);
+for(const src of sources){src.gamepad.buttons[0].value=0;src.gamepad.buttons[1].value=0;}
+tick();tick();
+const saveTip=probe.tip.clone();sources[0].gripSpace.x+=.55;
+tick();assert(!probe.engaged && probe.tip.distanceTo(saveTip)<1e-6);
+tick();assert(probe.engaged && probe.tip.distanceTo(saveTip)<1e-6);
+for(const id of TASK_ORDER){
+ UI.show('intro',{id});UI.drawMenu();
+ assert(UI.buttons.some(b=>b.id==='precise'));assert(UI.buttons.some(b=>b.id==='start'));
+ for(const b of UI.buttons)assert(b.x>=0 && b.y>=0 && b.x+b.w<=1280 && b.y+b.h<=960);
+}
+assert(scoreKey('rail',false)!==scoreKey('rail',true));
+console.log('Bimanual release, 30-degree scope, apertures, pad, camera stop, energy, threads, tracking spike and menus passed');
+
+// 連続縫合の最初の一針。両鉗子の目標位置・姿勢、開閉のみを入力する。
+function bimanualPass(hz){
+  GAME.start('rail'); GAME.state='play';S.assist=false;
+  const T=GM.task,N=T.N,s=T.st[0],L=ARMS[1],R=ARMS[2];
+  const l=.85,h=Math.sqrt(N.R**2-l*l);
+  const C=s.c.clone().addScaledVector(AXY,h),x=new V3(0,-h,l).normalize(),y=new V3(0,l,h).normalize();
+  const axis=x.clone().cross(y),Q=new QT().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x,y,axis));
+  const pose=ang=>new QT().setFromAxisAngle(axis,-ang).multiply(Q);
+  function command(arm,ang,at,closed){
+    const dir=new V3(arm===L?1:-1,0,0);
+    const radial=new V3(Math.cos(at),Math.sin(at),0).applyQuaternion(pose(ang));
+    arm.qCmd.copy(basisQ(dir,radial));arm.cmd.copy(C).addScaledVector(radial,N.R).addScaledVector(dir,.27);
+    arm.active=arm.engaged=true;arm.closed=closed;arm.jaw=closed?0:1;
+  }
+  const step=()=>GAME.step(1/hz);
+  // 初期状態は拾い上げた直後の姿勢。物体の把持と受け渡しはゲームの接触判定に任せる。
+  N.c.copy(C);N.q.copy(pose(-.08));N.snapshot();
+  command(L,-.08,2.86,true);step();assert.equal(N.holder?.id,1);
+  for(let i=1;i<=hz;i++){command(L,-.08+2.58*i/hz,2.86,true);step();}
+  assert(N.tis?.X && !T.si);
+  command(R,2.50,.28,true);step();
+  assert.equal(N.partner?.id,2);
+  const pos=N.c.clone();L.closed=false;L.jaw=1;step();
+  assert(!N.partner && N.holder===R && N.c.distanceTo(pos)<1e-4);
+  for(let i=1;i<=hz;i++){command(R,2.50+2.55*i/hz,.28,true);step();}
+  assert.equal(T.si,1);
+  assert.equal(T.tears,0);
+  assert.equal(T.passLog.length,1);
+  assert(Math.max(T.passLog[0].entry,T.passLog[0].exit)<.05);
+  assert.equal(T.pad.scars.length,2);
+}
+for(const hz of [36,72,90])bimanualPass(hz);
+console.log('Full game step: bilateral jaw contact, needle transfer and first stitch at 36 / 72 / 90 Hz passed');
+
+const cached=JSON.stringify(DB);
+for(const hz of [36,72,90]){
+ S.assist=hz===72;
+ GAME.start('rail',true);
+ HAND.R.hi=false;HAND.L.sp=false;
+ let both=false;
+ for(let i=0;i<13*hz;i++){
+   GAME.tick(1/hz,1/hz,false);
+   if(GM.task.N.partner)both=true;
+   if(i%15===0)UI.drawHud();
+ }
+ assert(both && GM.task.si===1 && GM.task.N.holder===ARMS[2]);
+ assert(!GM.task.tears && GM.task.strand.mesh.visible);
+ for(let i=0;i<hz*.35;i++)GAME.tick(1/hz,1/hz,false);
+ assert(!GAME.demo && !GM.task && UI.page==='intro' && UI.data.id==='rail');
+ assert.equal(JSON.stringify(DB),cached);
+}
+console.log('In-game demonstration passed at 36, 72 and 90 Hz, scores unchanged');
 `;
 new Function("THREE","assert",setup+code+checks)(THREE,assert);
